@@ -1,0 +1,2 @@
+# Замените /opt/ad-moderation-service на абсолютный путь к проекту.
+*/5 * * * * cd /opt/ad-moderation-service && mkdir -p /opt/ad-moderation-service/logs && /opt/ad-moderation-service/venv/bin/python -m jobs.moderation_monitor >> /opt/ad-moderation-service/logs/moderation_monitor_cron.log 2>&1
