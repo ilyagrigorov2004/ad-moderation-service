@@ -1,3 +1,6 @@
+import random
+from asyncio import sleep
+
 from schemas.predict import PredictRequest
 from repositories.ads import AdRepository
 
@@ -15,6 +18,9 @@ class ModerationService:
         # Эмуляция возможной ошибки бизнес-логики (например, при сбое внешнего ML-сервиса)
         if data.item_id == 0:
             raise BusinessLogicError("Item ID cannot be zero in business logic")
+
+        # Имитируем ожидание ответа модели, пока другие запросы выполняются.
+        await sleep(random.uniform(0.1, 6.0))
 
         # Наивная логика: подтвержденные пользователи без нарушений,
         # неподтвержденные - только при наличии изображений

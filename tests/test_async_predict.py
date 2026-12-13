@@ -8,6 +8,7 @@ import pytest
 from jobs.kafka import REQUESTS_TOPIC
 
 
+@pytest.mark.integration
 def test_async_predict_creates_task_and_event(api_client, ads, test_connection):
     item_id = ads["no_images"]
     response = api_client.post("/async_predict", json={"item_id": item_id})
@@ -39,11 +40,13 @@ def test_async_predict_creates_task_and_event(api_client, ads, test_connection):
     asyncio.run(check())
 
 
+@pytest.mark.integration
 def test_async_predict_missing_ad(api_client):
     response = api_client.post("/async_predict", json={"item_id": 1})
     assert response.status_code == 404
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "payload",
     [{}, {"item_id": 0}, {"item_id": -1}, {"item_id": 2**31},
@@ -53,6 +56,7 @@ def test_async_predict_invalid_id(api_client, payload):
     assert api_client.post("/async_predict", json=payload).status_code == 400
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "status,is_violation,error_message",
     [("pending", None, None), ("completed", True, None), ("failed", None, "Ad not found")],
@@ -85,15 +89,18 @@ def test_moderation_result(api_client, ads, test_connection, status, is_violatio
     }
 
 
+@pytest.mark.integration
 def test_moderation_result_missing_task(api_client):
     assert api_client.get("/moderation_result/1").status_code == 404
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("task_id", ["abc", "0", "-1", "2147483648"])
 def test_moderation_result_invalid_id(api_client, task_id):
     assert api_client.get(f"/moderation_result/{task_id}").status_code == 400
 
 
+@pytest.mark.integration
 def test_async_predict_rolls_back_if_writing_outbox_fails(api_client, ads, test_connection):
     async def reject_outbox_writes():
         connection = await test_connection()
@@ -116,6 +123,7 @@ def test_async_predict_rolls_back_if_writing_outbox_fails(api_client, ads, test_
     asyncio.run(check_empty_tables())
 
 
+@pytest.mark.integration
 def test_simple_predict_writes_audit_log(api_client, ads, audit_path):
     item_id = ads["no_images"]
     response = api_client.post("/simple_predict", params={"item_id": item_id})
@@ -126,6 +134,7 @@ def test_simple_predict_writes_audit_log(api_client, ads, audit_path):
     assert record == {"item_id": item_id, "is_violation": True, "endpoint": "/simple_predict"}
 
 
+@pytest.mark.integration
 def test_audit_failure_does_not_change_prediction(api_client, ads, audit_path, caplog):
     audit_path.mkdir()
     response = api_client.post("/simple_predict", params={"item_id": ads["no_images"]})

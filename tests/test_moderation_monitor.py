@@ -9,6 +9,7 @@ import pytest
 from jobs import moderation_monitor as monitor
 
 
+@pytest.mark.integration
 def test_collect_metrics(test_connection, monkeypatch):
     async def check():
         connection = await test_connection()
@@ -46,6 +47,7 @@ def test_collect_metrics(test_connection, monkeypatch):
     asyncio.run(check())
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(("oldest", "alert"), [(None, False), (600, False), (601, True)])
 def test_run_monitor_writes_alert(tmp_path, monkeypatch, oldest, alert):
     collect = AsyncMock(return_value={"oldest_pending_seconds": oldest})
@@ -59,6 +61,7 @@ def test_run_monitor_writes_alert(tmp_path, monkeypatch, oldest, alert):
     assert record["oldest_pending_seconds"] == oldest
 
 
+@pytest.mark.integration
 def test_run_monitor_logs_database_failure(tmp_path, monkeypatch):
     connect = AsyncMock(side_effect=ConnectionRefusedError("database unavailable"))
     monkeypatch.setattr(monitor.asyncpg, "connect", connect)
@@ -70,6 +73,7 @@ def test_run_monitor_logs_database_failure(tmp_path, monkeypatch):
     assert "database unavailable" in record["error"]
 
 
+@pytest.mark.integration
 def test_monitor_skips_already_locked_run(tmp_path, monkeypatch):
     collect = AsyncMock()
     monkeypatch.setattr(monitor, "collect_metrics", collect)

@@ -1,17 +1,44 @@
 import asyncio
 import os
+from contextlib import asynccontextmanager
 from pathlib import Path
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import asyncpg
 import pytest
 from fastapi.testclient import TestClient
 
-from db.connection import database_url, get_connection
+from db.connection import database_url, get_connection_factory
+from db.prediction_cache import redis_client
 from main import app
 from repositories.ads import AdRepository
 from repositories.users import UserRepository
-from services import prediction_audit
+from services import moderation, prediction_audit
+
+
+@pytest.fixture(autouse=True)
+def model_sleep(monkeypatch):
+    sleep = AsyncMock()
+    monkeypatch.setattr(moderation, "sleep", sleep)
+    return sleep
+
+
+@pytest.fixture
+def redis_prefix(monkeypatch):
+    prefix = f"test:{uuid4().hex}"
+    monkeypatch.setenv("REDIS_URL", os.getenv("TEST_REDIS_URL", "redis://localhost:6379/0"))
+
+    async def cleanup():
+        async with redis_client() as redis:
+            keys = [key async for key in redis.scan_iter(match=f"{prefix}:*")]
+            if keys:
+                await redis.delete(*keys)
+
+    try:
+        yield prefix
+    finally:
+        asyncio.run(cleanup())
 
 
 @pytest.fixture(autouse=True)
@@ -73,20 +100,27 @@ def test_connection():
 
 
 @pytest.fixture
-def api_client(test_connection):
-    async def override_connection():
+def connect(test_connection):
+    @asynccontextmanager
+    async def open_connection():
         connection = await test_connection()
         try:
             yield connection
         finally:
             await connection.close()
 
-    app.dependency_overrides[get_connection] = override_connection
+    return open_connection
+
+
+@pytest.fixture
+def api_client(connect, redis_prefix):
+    app.dependency_overrides[get_connection_factory] = lambda: connect
     try:
         with TestClient(app) as client:
+            app.state.prediction_cache.prefix = redis_prefix
             yield client
     finally:
-        app.dependency_overrides.pop(get_connection, None)
+        app.dependency_overrides.pop(get_connection_factory, None)
 
 
 @pytest.fixture
