@@ -1,6 +1,5 @@
 import asyncio
 import json
-from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -11,21 +10,15 @@ import pytest
 from aiokafka import ConsumerRecord, TopicPartition
 from aiokafka.errors import CommitFailedError, KafkaConnectionError
 
+from db.prediction_cache import PredictionCache, redis_client
 from jobs import moderation_worker as worker
 from jobs.kafka import DLQ_TOPIC, REQUESTS_TOPIC, encode_json
+from repositories.moderation_tasks import ModerationTaskRepository
 
 
 @pytest.fixture
-def connect(test_connection):
-    @asynccontextmanager
-    async def open_connection():
-        connection = await test_connection()
-        try:
-            yield connection
-        finally:
-            await connection.close()
-
-    return open_connection
+def tasks(connect):
+    return ModerationTaskRepository(connect, AsyncMock(spec=PredictionCache))
 
 
 @pytest.fixture
@@ -109,14 +102,15 @@ def check_dlq(producer, message, error_type, attempts):
     return payload
 
 
-def test_duplicate_is_predicted_once(connect, pending_request, producer, monkeypatch):
+@pytest.mark.integration
+def test_duplicate_is_predicted_once(connect, tasks, pending_request, producer, monkeypatch):
     event, message = pending_request
     prediction = AsyncMock(return_value=True)
     monkeypatch.setattr(worker.ModerationService, "predict_violation", prediction)
     consumer = make_consumer(message, replace(message, offset=message.offset + 1))
 
     async def check():
-        await worker.consume(connect, consumer, producer)
+        await worker.consume(tasks, consumer, producer)
         task, count = await task_state(connect, event)
         assert count == 1
         assert task["status"] == "completed"
@@ -134,15 +128,16 @@ def test_duplicate_is_predicted_once(connect, pending_request, producer, monkeyp
     ]
 
 
+@pytest.mark.integration
 def test_temporary_error_retried_until_success(
-    connect, pending_request, producer, pause, monkeypatch
+    connect, tasks, pending_request, producer, pause, monkeypatch
 ):
     event, message = pending_request
     prediction = AsyncMock(side_effect=[TimeoutError(), TimeoutError(), True])
     monkeypatch.setattr(worker.ModerationService, "predict_violation", prediction)
 
     async def check():
-        await worker.process_message(connect, producer, message)
+        await worker.process_message(tasks, producer, message)
         task, count = await task_state(connect, event)
         assert count == 1
         assert task["status"] == "completed"
@@ -154,8 +149,9 @@ def test_temporary_error_retried_until_success(
     producer.send_and_wait.assert_not_awaited()
 
 
+@pytest.mark.integration
 def test_deleted_ad_is_permanent_error_and_committed_after_dlq(
-    connect, pending_request, producer, pause
+    connect, tasks, pending_request, producer, pause
 ):
     event, message = pending_request
     consumer = make_consumer(message, replace(message, offset=message.offset + 1))
@@ -173,7 +169,7 @@ def test_deleted_ad_is_permanent_error_and_committed_after_dlq(
     async def check():
         async with connect() as connection:
             await connection.execute("DELETE FROM ads WHERE id = $1", event["item_id"])
-        await worker.consume(connect, consumer, producer)
+        await worker.consume(tasks, consumer, producer)
 
     consumer.commit.side_effect = check_commit
     asyncio.run(check())
@@ -181,9 +177,10 @@ def test_deleted_ad_is_permanent_error_and_committed_after_dlq(
     assert consumer.commit.await_count == 2
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize("dlq_unavailable", [False, True])
 def test_exhausted_retries_require_confirmed_dlq_before_commit(
-    connect, pending_request, producer, pause, monkeypatch, dlq_unavailable
+    connect, tasks, pending_request, producer, pause, monkeypatch, dlq_unavailable
 ):
     event, message = pending_request
     prediction = AsyncMock(side_effect=worker.TemporaryModerationError("Model busy"))
@@ -195,13 +192,13 @@ def test_exhausted_retries_require_confirmed_dlq_before_commit(
     async def check():
         if dlq_unavailable:
             with pytest.raises(KafkaConnectionError):
-                await worker.consume(connect, consumer, producer)
+                await worker.consume(tasks, consumer, producer)
             task, count = await task_state(connect, event)
             assert task["status"] == "pending"
             assert count == 0
             consumer.commit.assert_not_awaited()
         else:
-            await worker.consume(connect, consumer, producer)
+            await worker.consume(tasks, consumer, producer)
             task, count = await task_state(connect, event)
             assert task["status"] == "failed"
             assert task["error_message"] == "Model busy"
@@ -229,13 +226,13 @@ def test_invalid_message_is_sent_to_dlq_without_touching_db(producer):
         serialized_value_size=1,
         headers=[],
     )
-    connect = MagicMock()
+    tasks = MagicMock()
     consumer = make_consumer(message)
-    asyncio.run(worker.consume(connect, consumer, producer))
+    asyncio.run(worker.consume(tasks, consumer, producer))
 
     payload = check_dlq(producer, message, "PermanentModerationError", attempts=1)
     assert payload["original"] == {"base64": "/w=="}
-    connect.assert_not_called()
+    tasks.connect.assert_not_called()
     consumer.commit.assert_awaited_once_with(
         {TopicPartition(REQUESTS_TOPIC, message.partition): message.offset + 1}
     )
@@ -250,7 +247,8 @@ def test_backoff_delay(attempt, base_delay, jitter, monkeypatch):
     uniform.assert_called_once_with(0, worker.BACKOFF_JITTER_S)
 
 
-def test_invalid_event_resolves_task_from_outbox(connect, pending_request, producer):
+@pytest.mark.integration
+def test_invalid_event_resolves_task_from_outbox(connect, tasks, pending_request, producer):
     event, message = pending_request
     invalid_body = encode_json({**event, "task_id": "invalid"})
     invalid_message = replace(
@@ -267,7 +265,7 @@ def test_invalid_event_resolves_task_from_outbox(connect, pending_request, produ
                 message.key.decode(),
                 message.value.decode(),
             )
-        await worker.consume(connect, consumer, producer)
+        await worker.consume(tasks, consumer, producer)
         task, count = await task_state(connect, event)
         assert count == 1
         assert task["status"] == "failed"
@@ -294,3 +292,45 @@ def test_worker_reconnects_after_infrastructure_errors(pause, monkeypatch):
     assert pause.await_args_list == [
         call(delay) for delay in (0.5, 1, 2, 4, 8, 10, 10, 10)
     ]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("deleted, expected", [(False, "completed"), (True, "failed")])
+def test_worker_invalidates_cached_status(
+    connect, pending_request, producer, api_client, redis_prefix, deleted, expected
+):
+    event, message = pending_request
+    item_id, task_id = event["item_id"], event["task_id"]
+    path = f"/moderation_result/{task_id}"
+    assert api_client.get(path).json()["status"] == "pending"
+    assert api_client.post("/simple_predict", params={"item_id": item_id}).status_code == 200
+
+    async def process():
+        async with redis_client() as redis:
+            cache = PredictionCache(redis, redis_prefix)
+            assert (await cache.get_task(task_id)).status == "pending"
+            if deleted:
+                async with connect() as connection:
+                    await connection.execute("DELETE FROM ads WHERE id = $1", item_id)
+            tasks = ModerationTaskRepository(connect, cache)
+            await worker.process_message(tasks, producer, message)
+            assert await cache.get_task(task_id) is None
+            assert await cache.get_item(item_id) is None
+
+    asyncio.run(process())
+    assert api_client.get(path).json()["status"] == expected
+
+
+@pytest.mark.integration
+def test_worker_skips_published_request_after_close(
+    api_client, tasks, pending_request, producer, model_sleep
+):
+    event, message = pending_request
+    response = api_client.post("/close", params={"item_id": event["item_id"]})
+    assert response.status_code == 200
+    consumer = make_consumer(message)
+    asyncio.run(worker.consume(tasks, consumer, producer))
+    model_sleep.assert_not_awaited()
+    producer.send_and_wait.assert_not_awaited()
+    consumer.commit.assert_awaited_once()
+    assert api_client.get(f"/moderation_result/{event['task_id']}").status_code == 404

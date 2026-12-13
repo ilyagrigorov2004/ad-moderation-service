@@ -5,8 +5,7 @@ import base64
 import json
 import logging
 import random
-from collections.abc import Callable
-from contextlib import AbstractAsyncContextManager, AsyncExitStack
+from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 from typing import Annotated
 from uuid import UUID
@@ -15,10 +14,13 @@ import asyncpg
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRecord, TopicPartition
 from aiokafka.errors import KafkaError
 from pydantic import BaseModel, Field, ValidationError
+from redis.exceptions import RedisError
 
 from db.connection import database_url
+from db.prediction_cache import PredictionCache, redis_client
 from jobs.kafka import DLQ_TOPIC, REQUESTS_TOPIC, bootstrap_servers, encode_json
 from repositories.ads import AdRepository
+from repositories.moderation_tasks import ModerationTaskRepository
 from schemas.moderation_tasks import MAX_DB_ID
 from services.moderation import BusinessLogicError, ModerationService
 
@@ -41,7 +43,6 @@ DATABASE_ERRORS = (
 
 logger = logging.getLogger(__name__)
 
-ConnectionFactory = Callable[[], AbstractAsyncContextManager[asyncpg.Connection]]
 DatabaseId = Annotated[int, Field(strict=True, gt=0, le=MAX_DB_ID)]
 
 
@@ -88,21 +89,31 @@ async def claim_event(connection: asyncpg.Connection, event_id: UUID) -> bool:
     return inserted is not None
 
 
-async def handle_event(connect: ConnectionFactory, event: ModerationEvent) -> None:
+async def handle_event(
+    tasks: ModerationTaskRepository, event: ModerationEvent
+) -> None:
     try:
-        async with connect() as connection, connection.transaction():
+        async with tasks.connect() as connection, connection.transaction():
             if not await claim_event(connection, event.event_id):
                 logger.info("Событие %s уже обработано", event.event_id)
                 return
 
+            # FOR KEY SHARE защищает задачу от удаления, но позволяет
+            # клиентам читать и кэшировать pending во время работы модели.
             item_id = await connection.fetchval(
                 """
                 SELECT item_id FROM moderation_results
                 WHERE id = $1 AND status = 'pending'
-                FOR UPDATE
+                FOR KEY SHARE
                 """,
                 event.task_id,
             )
+            if item_id is None and await connection.fetchval(
+                "SELECT is_closed FROM ads WHERE id = $1", event.item_id
+            ):
+                # Закрытие удаляет задачи, в том числе уже отправленные в Kafka.
+                logger.info("Объявление %s закрыто, пропускаем задачу", event.item_id)
+                return
             if item_id != event.item_id:
                 raise PermanentModerationError(
                     "No pending moderation task matches the request"
@@ -118,14 +129,8 @@ async def handle_event(connect: ConnectionFactory, event: ModerationEvent) -> No
                     payload
                 )
 
-            await connection.execute(
-                """
-                UPDATE moderation_results
-                SET status = 'completed', is_violation = $2, processed_at = now()
-                WHERE id = $1
-                """,
-                event.task_id,
-                is_violation,
+            await tasks.finish(
+                connection, event.task_id, item_id, is_violation=is_violation
             )
     except (BusinessLogicError, ValidationError) as error:
         raise PermanentModerationError(str(error)) from error
@@ -134,11 +139,11 @@ async def handle_event(connect: ConnectionFactory, event: ModerationEvent) -> No
 
 
 async def handle_with_retry(
-    connect: ConnectionFactory, event: ModerationEvent
+    tasks: ModerationTaskRepository, event: ModerationEvent
 ) -> tuple[Exception, int] | None:
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
-            await handle_event(connect, event)
+            await handle_event(tasks, event)
             return None
         except PermanentModerationError as error:
             return error, attempt
@@ -194,7 +199,7 @@ def recover_event_id(raw: bytes | None) -> UUID | None:
 
 
 async def reject_message(
-    connect: ConnectionFactory,
+    tasks: ModerationTaskRepository,
     producer: AIOKafkaProducer,
     message: ConsumerRecord,
     error: Exception,
@@ -206,14 +211,11 @@ async def reject_message(
         await send_to_dlq(producer, message, error, attempts)
         return
 
-    async with connect() as connection, connection.transaction():
+    async with tasks.connect() as connection, connection.transaction():
         if not await claim_event(connection, event_id):
             logger.info("Событие %s уже обработано", event_id)
             return
 
-        # Сбой публикации откатит транзакцию. При сбое после публикации
-        # и до коммита повторная доставка может дать дубль в DLQ.
-        await send_to_dlq(producer, message, error, attempts)
         if event is None:
             raw = await connection.fetchval(
                 "SELECT payload::text FROM outbox WHERE event_id = $1", event_id
@@ -221,40 +223,41 @@ async def reject_message(
             try:
                 event = parse_event(raw)
             except PermanentModerationError:
-                return
+                event = None
 
-        await connection.execute(
-            """
-            UPDATE moderation_results
-            SET status = 'failed', error_message = $3, processed_at = now()
-            WHERE id = $1 AND item_id = $2 AND status = 'pending'
-            """,
-            event.task_id,
-            event.item_id,
-            str(error),
-        )
+        if event is not None:
+            await tasks.finish(
+                connection, event.task_id, event.item_id, error_message=str(error)
+            )
+
+        # При недоступной DLQ откатываем статус и processed_events.
+        await send_to_dlq(producer, message, error, attempts)
 
 
 async def process_message(
-    connect: ConnectionFactory, producer: AIOKafkaProducer, message: ConsumerRecord
+    tasks: ModerationTaskRepository,
+    producer: AIOKafkaProducer,
+    message: ConsumerRecord,
 ) -> None:
     try:
         event = parse_event(message.value)
     except PermanentModerationError as error:
-        await reject_message(connect, producer, message, error, attempts=1)
+        await reject_message(tasks, producer, message, error, attempts=1)
         return
 
-    failure = await handle_with_retry(connect, event)
+    failure = await handle_with_retry(tasks, event)
     if failure is not None:
         error, attempts = failure
-        await reject_message(connect, producer, message, error, attempts, event)
+        await reject_message(tasks, producer, message, error, attempts, event)
 
 
 async def consume(
-    connect: ConnectionFactory, consumer: AIOKafkaConsumer, producer: AIOKafkaProducer
+    tasks: ModerationTaskRepository,
+    consumer: AIOKafkaConsumer,
+    producer: AIOKafkaProducer,
 ) -> None:
     async for message in consumer:
-        await process_message(connect, producer, message)
+        await process_message(tasks, producer, message)
         partition = TopicPartition(message.topic, message.partition)
         await consumer.commit({partition: message.offset + 1})
 
@@ -281,7 +284,9 @@ async def run_consumer() -> None:
         stack.push_async_callback(consumer.stop)
         await consumer.start()
         logger.info("Читаем %s в группе %s", REQUESTS_TOPIC, CONSUMER_GROUP)
-        await consume(pool.acquire, consumer, producer)
+        redis = await stack.enter_async_context(redis_client())
+        tasks = ModerationTaskRepository(pool.acquire, PredictionCache(redis))
+        await consume(tasks, consumer, producer)
 
 
 async def main() -> None:
@@ -290,7 +295,7 @@ async def main() -> None:
         try:
             await run_consumer()
             return
-        except (KafkaError, *DATABASE_ERRORS) as error:
+        except (KafkaError, RedisError, *DATABASE_ERRORS) as error:
             logger.warning("Сбой воркера: %s. Повтор через %s с", error, delay)
             await asyncio.sleep(delay)
             delay = min(delay * 2, BACKOFF_CAP_S)

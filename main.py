@@ -1,11 +1,22 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from db.prediction_cache import PredictionCache, redis_client
 from routers.users import router as user_router
 from routers.predict import router as predict_router
 
-app = FastAPI()
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with redis_client() as redis:
+        app.state.prediction_cache = PredictionCache(redis)
+        yield
+
+
+app = FastAPI(lifespan=lifespan)
 
 
 @app.exception_handler(RequestValidationError)

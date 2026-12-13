@@ -27,6 +27,7 @@ async def add_event(connection, item_id: int, published: bool = False):
     return event_id
 
 
+@pytest.mark.integration
 def test_relay_publishes_only_unsent_events(test_connection):
     async def check():
         connection = await test_connection()
@@ -60,6 +61,7 @@ def test_relay_publishes_only_unsent_events(test_connection):
     asyncio.run(check())
 
 
+@pytest.mark.integration
 def test_relay_does_not_mark_failed_publish(test_connection):
     async def check():
         connection = await test_connection()
@@ -86,6 +88,7 @@ def test_relay_does_not_mark_failed_publish(test_connection):
     asyncio.run(check())
 
 
+@pytest.mark.integration
 def test_relay_skips_event_locked_by_another_relay(test_connection):
     async def check():
         first = await test_connection()
