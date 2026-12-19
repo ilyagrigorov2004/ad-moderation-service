@@ -15,6 +15,8 @@ HTTP_DURATION = Histogram(
 HTTP_IN_FLIGHT = Gauge("http_in_flight_requests", "Requests awaiting a response")
 
 MODEL_PREDICTIONS = Counter("model_predictions_total", "Model outcomes", ["result"])
+MODEL_IN_FLIGHT = Gauge("model_in_flight", "Active model calls from synchronous endpoints")
+MODEL_REJECTED = Counter("model_rejected_total", "Synchronous model calls rejected while waiting for a slot")
 MODEL_DURATION = Histogram(
     "model_prediction_duration_seconds", "Model call time", buckets=REQUEST_BUCKETS,
 )

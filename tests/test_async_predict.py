@@ -27,6 +27,7 @@ def test_async_predict_creates_task_and_event(api_client, ads, test_connection):
             assert task["is_violation"] is None
             assert event["topic"] == REQUESTS_TOPIC
             assert event["key"] == str(item_id)
+            assert event["trace_id"] == response.headers["X-Request-ID"]
             assert event["published_at"] is None
             assert json.loads(event["payload"]) == {
                 "task_id": task_id,
@@ -131,6 +132,7 @@ def test_simple_predict_writes_audit_log(api_client, ads, audit_path):
     line, = audit_path.read_text(encoding="utf-8").splitlines()
     record = json.loads(line)
     assert datetime.fromisoformat(record.pop("timestamp")).tzinfo is not None
+    assert record.pop("trace_id") == response.headers["X-Request-ID"]
     assert record == {"item_id": item_id, "is_violation": True, "endpoint": "/simple_predict"}
 
 

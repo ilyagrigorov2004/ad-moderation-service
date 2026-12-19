@@ -8,24 +8,34 @@ from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from redis.exceptions import RedisError
 from starlette.routing import Route
+from starlette.types import ASGIApp
 
 from db.connection import ConnectionFactory, DatabaseUnavailable, api_pool, get_connection_factory
 from db.prediction_cache import PredictionCache, redis_client
 from http_metrics import HTTPMetricsMiddleware
+from request_trace import RequestTraceMiddleware
 from routers.predict import router as predict_router
 from routers.users import router as user_router
 from services.moderation import ModelTimeoutError
+from services.model_bulkhead import ModelBulkhead, ModelOverloaded
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    app.state.model_bulkhead = ModelBulkhead()
     async with api_pool() as pool, redis_client() as redis:
         app.state.db_pool = pool
         app.state.prediction_cache = PredictionCache(redis)
         yield
 
 
-app = FastAPI(lifespan=lifespan)
+class ModerationAPI(FastAPI):
+    def build_middleware_stack(self) -> ASGIApp:
+        # Оборачиваем также ServerErrorMiddleware, чтобы вернуть ID при HTTP 500.
+        return RequestTraceMiddleware(super().build_middleware_stack())
+
+
+app = ModerationAPI(lifespan=lifespan)
 
 
 @app.exception_handler(RequestValidationError)
@@ -46,6 +56,15 @@ async def model_timeout(request: Request, exc: ModelTimeoutError):
     return JSONResponse(
         status_code=503,
         content={"detail": "Model timed out. Use /async_predict to request background moderation."},
+    )
+
+
+@app.exception_handler(ModelOverloaded)
+async def model_overloaded(request: Request, exc: ModelOverloaded):
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Model is busy. Retry later."},
+        headers={"Retry-After": "1"},
     )
 
 

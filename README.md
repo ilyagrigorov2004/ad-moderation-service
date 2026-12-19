@@ -26,7 +26,7 @@ pgmigrate -d db -t latest migrate
 
 | Процесс | Команда |
 | --- | --- |
-| API | `fastapi dev --host 0.0.0.0` |
+| API | `python -m uvicorn main:app --host 0.0.0.0 --log-config logging.json` |
 | Relay | `python -m jobs.outbox_relay` |
 | Воркер | `python -m jobs.moderation_worker` |
 
@@ -146,6 +146,8 @@ curl -X POST 'http://127.0.0.1:8000/close?item_id=1'
 | `MODEL_DELAY_MAX_S` | `6` | Максимальная задержка модели в секундах |
 | `MODEL_FAILURE_RATE` | `0` | Доля вызовов модели с искусственным сбоем |
 | `MODEL_TIMEOUT_S` | `3` | Предел ожидания модели в секундах |
+| `MODEL_MAX_CONCURRENCY` | `32` | Общий лимит одновременных вызовов модели из синхронных ручек на процесс API. Значение `0` отключает лимит |
+| `MODEL_QUEUE_TIMEOUT_S` | `0.05` | Максимальное ожидание слота модели в секундах |
 
 Таймаут в `/predict` и `/simple_predict` даёт 503 с указанием на
 `/async_predict`. Воркер повторяет таймауты и временные сбои модели по
@@ -190,7 +192,7 @@ python -m jobs.moderation_monitor
 
 ```bash
 python -m scripts.seed > load/items.json
-MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 python -m uvicorn main:app --host 0.0.0.0 --no-access-log
+MODEL_MAX_CONCURRENCY=0 MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 python -m uvicorn main:app --host 0.0.0.0 --log-config logging.json --no-access-log
 ```
 
 В другом терминале запустите k6. Сценарий подаёт заданное число новых
@@ -252,7 +254,7 @@ docker compose run --rm k6 run -e RATE=100 -e DURATION=35s /scripts/k6.js
 
 ```bash
 python -m scripts.seed --count 40000 > load/items.json
-MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 MODEL_FAILURE_RATE=0.2 python -m uvicorn main:app --host 0.0.0.0 --no-access-log
+MODEL_MAX_CONCURRENCY=0 MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 MODEL_FAILURE_RATE=0.2 python -m uvicorn main:app --host 0.0.0.0 --log-config logging.json --no-access-log
 ```
 
 ```bash
@@ -266,6 +268,105 @@ docker compose run --rm k6 run -e RATE=150 -e DURATION=150s /scripts/k6.js
 долю 5xx в часовом окне.
 
 ![SimplePredictErrorBudgetBurn в состоянии firing](observability/screenshots/alert-firing.png)
+
+## Бонус 1. Bulkhead и load shedding
+
+`/predict` и `/simple_predict` делят один семафор на процесс API.
+`/simple_predict` занимает слот только при вызове модели после промаха
+кэша. Если за `MODEL_QUEUE_TIMEOUT_S` слот не освободился, API
+возвращает 503 с `Retry-After: 1`. Таймаут самой модели отсчитывается
+после выдачи слота. Асинхронный воркер обрабатывает свою очередь независимо.
+Метрика `model_in_flight` показывает модельные вызовы в работе, а
+`model_rejected_total` считает отказы из-за ожидания слота.
+
+Для сравнения использован поток из 650 новых запросов/с в течение 25 с,
+что выше измеренной границы из основного прогона. k6 берёт новый
+`item_id` для каждого запроса, чтобы нагрузка проходила через модель.
+По окончании всплеска он отправляет 5 контрольных запросов/с в течение
+12 с. Время восстановления измеряется от конца всплеска до ответа на
+третий подряд контрольный запрос с HTTP 200 и задержкой до 350 мс.
+
+```bash
+python -m scripts.seed --count 20000 > load/items-bulkhead.json
+
+# Первый запуск API. Для второго запуска замените 0 на 24.
+MODEL_MAX_CONCURRENCY=0 MODEL_QUEUE_TIMEOUT_S=0.05 \
+  MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 \
+  python -m uvicorn main:app --host 0.0.0.0 --log-config logging.json --no-access-log
+```
+
+Для каждого запуска API используйте отдельную пустую базу Redis через
+`REDIS_URL`, например `redis://localhost:6379/12` и
+`redis://localhost:6379/13`. Запустите один сценарий для каждого режима.
+
+```bash
+docker compose run --rm -e GOMAXPROCS=1 k6 run -e RATE=650 -e BURST_SECONDS=25 /scripts/bulkhead.js
+```
+
+Повторите сравнение с аргументом `-e ENDPOINT=/predict` для k6, чтобы
+проверить семафор при вызове модели без чтения PostgreSQL и Redis. На
+стенде API был закреплён за одним логическим ядром. k6 мог использовать
+до 600 VU для всплеска и записывал пропущенные итерации отдельно от
+ошибок отправленных запросов.
+
+| Ручка | Слоты | Запросы k6 | p99 успешных | Ошибки k6 | Отказы по лимиту | Пропуски k6 | Восстановление |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `/simple_predict` | без лимита | 6 176 | 4,73 с | 86,51% | 0% | 10 074 | 1,67 с |
+| `/simple_predict` | 24 | 6 282 | 4,85 с | 87,75% | 2,91% | 9 969 | 2,11 с |
+| `/predict` | без лимита | 10 786 | 3,03 с | 0% | 0% | 5 446 | 1,66 с |
+| `/predict` | 24 | 14 112 | 1,57 с | 84,27% | 84,27% | 2 139 | 1,46 с |
+
+Доли ошибок и отказов рассчитаны по отправленным запросам всплеска.
+На `/predict` лимит сократил p99 успешных ответов с 3,03 до 1,57 с и
+время восстановления с 1,66 до 1,46 с. При этом 84,27% отправленных
+запросов получили 503 с `Retry-After`.
+
+На холодном `/simple_predict` до семафора выполняется чтение PostgreSQL.
+За всплеск и восстановление пул зарегистрировал 5 305 таймаутов выдачи
+соединения без семафора и 5 048 с лимитом в 24 слота. При включённом
+лимите модели p99 и время восстановления в этом сценарии выросли.
+
+## Бонус 2. Сквозной trace_id
+
+API возвращает `X-Request-ID` в HTTP-ответе. API принимает ID длиной
+до 128 печатных ASCII-символов и генерирует новый ID при пустом или
+некорректном заголовке. Для `/async_predict` ID записывается в
+`outbox.trace_id` вместе с задачей, relay добавляет его в заголовок
+Kafka `trace_id`, а воркер использует его в логах обработки, ретраев и
+отправки в DLQ. Служебные записи без запроса и старые события без ID
+содержат `"trace_id": null`. У метрик нет лейбла `trace_id`.
+
+После миграции `V0004` запустите процессы в трёх терминалах и
+перенаправьте их вывод в файлы.
+
+```bash
+mkdir -p logs
+python -m uvicorn main:app --host 0.0.0.0 --log-config logging.json > logs/api.jsonl 2>&1
+python -m jobs.outbox_relay > logs/relay.jsonl 2>&1
+python -m jobs.moderation_worker > logs/worker.jsonl 2>&1
+```
+
+Подставьте ID открытого объявления. Сразу после запроса запись API уже
+видна, а записи relay и воркера появятся после публикации и обработки.
+
+```bash
+TRACE_ID=hw6-bonus-1797695879
+ITEM_ID=40001
+curl -si http://localhost:8000/async_predict \
+  -H "X-Request-ID: $TRACE_ID" -H 'Content-Type: application/json' \
+  -d "{\"item_id\":$ITEM_ID}"
+grep -hF "$TRACE_ID" logs/{api,relay,worker}.jsonl | grep '"event"'
+```
+
+В проверочном запросе API вернул `202 Accepted` с
+`x-request-id: hw6-bonus-1797695879` и телом
+`{"task_id":4,"status":"pending"}`. По этому ID нашлись записи всех трёх процессов.
+
+```jsonl
+{"timestamp": "2026-12-19T15:57:59.699464+00:00", "level": "INFO", "logger": "routers.predict", "message": "Задача поставлена в очередь", "trace_id": "hw6-bonus-1797695879", "event": "moderation_enqueued", "task_id": 4}
+{"timestamp": "2026-12-19T15:57:59.809303+00:00", "level": "INFO", "logger": "moderation.relay", "message": "Событие outbox опубликовано", "trace_id": "hw6-bonus-1797695879", "event": "outbox_published", "event_id": "6d929764-7388-4f40-960e-8708abee173d"}
+{"timestamp": "2026-12-19T15:58:00.045852+00:00", "level": "INFO", "logger": "moderation.worker", "message": "Задача модерации завершена", "trace_id": "hw6-bonus-1797695879", "event": "moderation_completed", "task_id": 4, "event_id": "6d929764-7388-4f40-960e-8708abee173d"}
+```
 
 ## Тесты
 

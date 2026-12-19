@@ -34,7 +34,9 @@ def test_http_metrics_use_route_templates_and_count_exceptions(monkeypatch):
         assert client.get("/moderation_result/1").status_code == 404
         assert client.get("/moderation_result/2").status_code == 404
         assert client.get("/missing").status_code == 404
-        assert client.get("/moderation_result/3").status_code == 500
+        failed = client.get("/moderation_result/3", headers={"X-Request-ID": "error-trace"})
+        assert failed.status_code == 500
+        assert failed.headers["X-Request-ID"] == "error-trace"
         assert client.get("/openapi.json").status_code == 200
         assert client.get("/metrics").status_code == 200
 

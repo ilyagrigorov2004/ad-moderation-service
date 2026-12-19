@@ -3,6 +3,8 @@ import logging
 from datetime import datetime, timezone
 from pathlib import Path
 
+from request_trace import trace_id
+
 logger = logging.getLogger(__name__)
 AUDIT_PATH = Path("logs/predictions.jsonl")
 
@@ -10,6 +12,7 @@ AUDIT_PATH = Path("logs/predictions.jsonl")
 def write_prediction(item_id: int, is_violation: bool, endpoint: str) -> None:
     record = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
+        "trace_id": trace_id.get(),
         "item_id": item_id,
         "is_violation": is_violation,
         "endpoint": endpoint,

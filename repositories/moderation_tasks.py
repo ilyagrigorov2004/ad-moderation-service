@@ -8,6 +8,7 @@ import asyncpg
 from db.connection import ConnectionFactory
 from db.prediction_cache import PredictionCache
 from jobs.kafka import REQUESTS_TOPIC
+from request_trace import trace_id
 from repositories.ads import AdRepository
 from schemas.moderation_tasks import ModerationResultResponse
 from schemas.predict import PredictRequest, PredictResponse
@@ -47,13 +48,14 @@ class ModerationTaskRepository:
             }
             await connection.execute(
                 """
-                INSERT INTO outbox (event_id, topic, key, payload)
-                VALUES ($1, $2, $3, $4::jsonb)
+                INSERT INTO outbox (event_id, topic, key, payload, trace_id)
+                VALUES ($1, $2, $3, $4::jsonb, $5)
                 """,
                 event_id,
                 REQUESTS_TOPIC,
                 str(item_id),
                 json.dumps(payload),
+                trace_id.get(),
             )
             return task["id"]
 

@@ -24,6 +24,7 @@ from jobs.kafka import DLQ_TOPIC, REQUESTS_TOPIC, bootstrap_servers, encode_json
 from metrics import MODERATION_DLQ, MODERATION_E2E, MODERATION_MESSAGES, MODERATION_RETRIES
 from repositories.ads import AdRepository
 from repositories.moderation_tasks import ModerationTaskRepository
+from request_trace import bind_trace, configure_json_logging, kafka_trace, kafka_trace_headers
 from schemas.moderation_tasks import MAX_DB_ID
 from services.moderation import BusinessLogicError, ModelError, ModerationService
 
@@ -33,7 +34,7 @@ BACKOFF_BASE_S = 0.5
 BACKOFF_CAP_S = 10.0
 BACKOFF_JITTER_S = 0.25
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("moderation.worker")
 
 DatabaseId = Annotated[int, Field(strict=True, gt=0, le=MAX_DB_ID)]
 
@@ -127,6 +128,13 @@ async def handle_event(
         else:
             MODERATION_E2E.observe((datetime.now(timezone.utc) - created_at).total_seconds())
             MODERATION_MESSAGES.labels("completed").inc()
+            logger.info(
+                "Задача модерации завершена",
+                extra={
+                    "event": "moderation_completed", "task_id": event.task_id,
+                    "event_id": str(event.event_id),
+                },
+            )
     except (BusinessLogicError, ValidationError) as error:
         raise PermanentModerationError(str(error)) from error
     except (ModelError, *DATABASE_ERRORS) as error:
@@ -181,7 +189,9 @@ async def send_to_dlq(
         "Сообщение %s[%d]@%d отправляется в DLQ: %s",
         message.topic, message.partition, message.offset, error,
     )
-    await producer.send_and_wait(DLQ_TOPIC, encode_json(payload), key=message.key)
+    await producer.send_and_wait(
+        DLQ_TOPIC, encode_json(payload), key=message.key, **kafka_trace_headers(),
+    )
     MODERATION_DLQ.inc()
 
 
@@ -242,16 +252,17 @@ async def process_message(
     producer: AIOKafkaProducer,
     message: ConsumerRecord,
 ) -> None:
-    try:
-        event = parse_event(message.value)
-    except PermanentModerationError as error:
-        await reject_message(tasks, producer, message, error, attempts=1)
-        return
+    with bind_trace(kafka_trace(message.headers)):
+        try:
+            event = parse_event(message.value)
+        except PermanentModerationError as error:
+            await reject_message(tasks, producer, message, error, attempts=1)
+            return
 
-    failure = await handle_with_retry(tasks, event)
-    if failure is not None:
-        error, attempts = failure
-        await reject_message(tasks, producer, message, error, attempts, event)
+        failure = await handle_with_retry(tasks, event)
+        if failure is not None:
+            error, attempts = failure
+            await reject_message(tasks, producer, message, error, attempts, event)
 
 
 async def consume(
@@ -307,7 +318,7 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(message)s")
+    configure_json_logging()
     start_http_server(int(os.getenv("WORKER_METRICS_PORT", "8001")))
     try:
         asyncio.run(main())
