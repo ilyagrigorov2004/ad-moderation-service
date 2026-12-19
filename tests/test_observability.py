@@ -142,7 +142,7 @@ def test_pool_acquire_timeout_returns_503(monkeypatch):
     before = sample("db_pool_acquire_timeouts_total")
     with TestClient(app) as client:
         monkeypatch.setattr(app.state, "db_pool", SimpleNamespace(acquire=acquire))
-        response = client.get("/moderation_result/1")
+        response = client.post("/async_predict", json={"item_id": 1})
     assert response.status_code == 503
     acquire.assert_called_once_with(timeout=POOL_ACQUIRE_TIMEOUT_S)
     assert sample("db_pool_acquire_timeouts_total") - before == 1
