@@ -1,7 +1,6 @@
 import asyncio
 from unittest.mock import AsyncMock, Mock
 
-from repositories.ads import AdRepository
 from schemas.predict import PredictRequest
 from services import moderation
 
@@ -11,7 +10,7 @@ def test_prediction_awaits_random_model_delay(monkeypatch, valid_payload):
     sleep = AsyncMock()
     monkeypatch.setattr(moderation.random, "uniform", uniform)
     monkeypatch.setattr(moderation, "sleep", sleep)
-    service = moderation.ModerationService(AsyncMock(spec=AdRepository))
+    service = moderation.ModerationService()
 
     asyncio.run(service.predict_violation(PredictRequest(**valid_payload)))
 

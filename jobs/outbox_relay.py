@@ -11,7 +11,7 @@ from aiokafka.errors import KafkaError
 from prometheus_client import start_http_server
 
 from db.connection import POOL_ACQUIRE_TIMEOUT_S, database_url
-from jobs.kafka import bootstrap_servers
+from jobs.kafka import create_producer
 from metrics import OUTBOX_OLDEST, OUTBOX_UNPUBLISHED
 from request_trace import bind_trace, configure_json_logging, kafka_trace_headers
 
@@ -69,9 +69,7 @@ async def run_relay() -> None:
     while True:
         try:
             async with AsyncExitStack() as stack:
-                producer = AIOKafkaProducer(
-                    bootstrap_servers=bootstrap_servers(), acks="all"
-                )
+                producer = create_producer()
                 stack.push_async_callback(producer.stop)
                 await producer.start()
                 connection = await asyncpg.connect(database_url(), timeout=10)

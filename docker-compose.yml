@@ -71,6 +71,7 @@ services:
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --web.enable-lifecycle
+      - --storage.tsdb.retention.time=31d
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

@@ -17,7 +17,7 @@ async def seed(count: int) -> list[int]:
             seller = await UserRepository().create(connection, "k6", "Load test")
             rows = await connection.fetch(
                 """
-                INSERT INTO ads (seller_id, name, description, category, images_qty)
+                INSERT INTO advertisements (seller_id, name, description, category, images_qty)
                 SELECT $1, 'Load test ad ' || n, 'Seeded for k6', 1, n % 3
                 FROM generate_series(1, $2::integer) AS n
                 RETURNING id

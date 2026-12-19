@@ -1,34 +1,67 @@
-# Ad Moderation Service
+# Сервис модерации объявлений
 
-Домашние задания по курсу «Backend-разработка».
+Итоговый проект курса «Основы backend-разработки». Сервис оценивает объявление
+сразу или принимает его на фоновую модерацию. В учебной модели объявление
+считается нарушением, если продавец не верифицирован и у объявления нет изображений.
 
-- ДЗ №1: API модерации объявлений.
-- ДЗ №2: asyncio и потоки (папка `hw2`).
-- ДЗ №3: PostgreSQL, миграции, репозитории и `/simple_predict`.
-- ДЗ №4: фоновая модерация через PostgreSQL Outbox и Kafka.
-- ДЗ №5: кэширование предсказаний в Redis и закрытие объявлений.
-- ДЗ №6: наблюдаемость, SLO и устойчивость к сбоям.
+[Скринкаст, 1 мин 24 с](docs/demo.mp4) показывает HTTP-запрос, сообщение Kafka,
+логи API, relay и воркера, результат модерации, повторный запрос из Redis
+и метрики в Prometheus и Grafana.
+
+## Архитектура
+
+```mermaid
+flowchart LR
+    User[Клиент] --> API[FastAPI]
+    API --> Cache[(Redis)]
+    API --> DB[(PostgreSQL)]
+    DB -->|outbox| Relay[Relay]
+    Relay --> Kafka[Redpanda]
+    Kafka --> Worker[Воркеры]
+    Worker -->|результат и дедупликация| DB
+    Worker -->|инвалидация| Cache
+    Worker -->|необработанные сообщения| DLQ[DLQ]
+    Cron[Cron] --> DB
+    Prometheus -->|scrape| API
+    Prometheus -->|scrape| Relay
+    Prometheus -->|scrape| Worker
+    Grafana -->|PromQL| Prometheus
+```
+
+| Слой | Каталог или модуль |
+| --- | --- |
+| HTTP, схемы запросов и ответов | `main.py`, `routers/`, `schemas/` |
+| Модель, ограничение параллелизма и аудит | `services/` |
+| Запросы к данным и транзакции | `repositories/` |
+| Подключения к PostgreSQL, Redis и Kafka | `db/connection.py`, `db/prediction_cache.py`, `jobs/kafka.py` |
+| Relay, воркеры и задачи cron | `jobs/` |
+| Мониторинг и дашборд | `observability/` |
+| Миграции, нагрузочные сценарии и тесты | `db/migrations/`, `load/`, `tests/` |
 
 ## Запуск сервиса
 
-Нужны Python 3.12+ и Docker с Docker Compose. Откройте корень репозитория. Для сборки зависимости `psycopg2`, которую устанавливает `yandex-pgmigrate`, нужен `pg_config` из пакета разработки PostgreSQL (например, `libpq-dev` в Debian/Ubuntu).
+Нужны Python 3.12+, Docker с Docker Compose и Bash. Для сборки
+`psycopg2`, который использует `yandex-pgmigrate`, установите компилятор,
+заголовки Python и PostgreSQL. В Debian/Ubuntu это пакеты `build-essential`,
+`python3-dev`, `python3-venv` и `libpq-dev`. Команды выполняйте из корня проекта.
 
 ```bash
 python3 -m venv venv
 source venv/bin/activate
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 docker compose up -d --wait
 ./docker/redpanda/create_topics.sh
 pgmigrate -d db -t latest migrate
 ```
 
-В трёх отдельных терминалах с активированным `venv` запустите по одному процессу.
+Создайте каталог `mkdir -p logs`. В трёх отдельных терминалах с активированным
+`venv` запустите по одному процессу.
 
 | Процесс | Команда |
 | --- | --- |
-| API | `python -m uvicorn main:app --host 0.0.0.0 --log-config logging.json` |
-| Relay | `python -m jobs.outbox_relay` |
-| Воркер | `python -m jobs.moderation_worker` |
+| API | `MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 python -m uvicorn main:app --host 0.0.0.0 --log-config logging.json > logs/api.jsonl 2>&1` |
+| Relay | `python -m jobs.outbox_relay > logs/relay.jsonl 2>&1` |
+| Воркер | `MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 python -m jobs.moderation_worker > logs/worker.jsonl 2>&1` |
 
 Swagger UI доступен на http://127.0.0.1:8000/docs, Redpanda Console на
 http://localhost:8080. По умолчанию relay и воркер подключаются к брокеру
@@ -40,64 +73,76 @@ Prometheus доступен на http://localhost:9090, Grafana с готовы�
 «Модерация объявлений» — на http://localhost:3000/d/moderation. Prometheus
 опрашивает API на порту 8000, воркер на 8001 и relay на 8002 каждые 5 секунд.
 
-База по умолчанию: `hw`, порт `5435`, пользователь и пароль `postgres` (только локальная разработка). Для приложения адрес можно переопределить переменной окружения `DATABASE_URL`; для pgmigrate используется `db/migrations.yml`.
+Локальная БД `hw` слушает порт `5435`. Пользователь и пароль по умолчанию —
+`postgres`. Для приложения адрес можно переопределить переменной
+`DATABASE_URL`. Pgmigrate читает адрес из `db/migrations.yml`.
+
+### Несколько воркеров
+
+Запустите второй воркер в отдельном терминале с теми же `DATABASE_URL`,
+`REDIS_URL` и `KAFKA_BOOTSTRAP_SERVERS`. Для метрик укажите свободный порт.
+
+```bash
+WORKER_METRICS_PORT=8011 MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 \
+  python -m jobs.moderation_worker > logs/worker-2.jsonl 2>&1
+docker compose exec -T redpanda rpk group describe moderation-worker
+```
+
+Оба процесса входят в consumer group `moderation-worker`. Kafka
+распределяет между ними три партиции. При `SIGINT` или `SIGTERM` воркер
+завершает текущее сообщение, подтверждает его offset и закрывает соединения.
+Чтобы собирать метрики второго воркера, добавьте `host.docker.internal:8011`
+в список целей `worker` в `observability/prometheus/prometheus.yml` и примените
+конфигурацию через `curl -fsS -X POST http://localhost:9090/-/reload`.
 
 ## Схема БД
 
-`users.id` — первичный ключ пользователя.
-`ads.id` — первичный ключ объявления.
-`ads.seller_id` — внешний ключ на `users.id` (один пользователь может иметь несколько объявлений).
-Количество нарушений и изображений не может быть отрицательным.
+Таблица `advertisements` связана с `users` через внешний ключ `seller_id`.
+Миграция `V0005` сохраняет прежние данные и создаёт представление `ads`
+для совместимости. `/simple_predict` получает данные продавца и открытого
+объявления одним `JOIN`.
 
-## Пример проверки
+Задачи хранятся в `moderation_results`, события для доставки в Kafka —
+в `outbox`, ID уже обработанных событий — в `processed_events`.
 
-Подключиться к базе:
+## Проверка HTTP API
+
+| Запрос | Что принимает | Что возвращает |
+| --- | --- | --- |
+| `POST /predict` | Поля объявления и продавца в JSON | 200 и `is_violation` |
+| `POST /simple_predict` | `item_id` в строке запроса | 200 и `is_violation` |
+| `POST /async_predict` | JSON с `item_id` | 202, `task_id` и статус `pending` |
+| `GET /moderation_result/{task_id}` | ID задачи в пути | 200, статус и результат задачи |
+| `POST /close` | `item_id` в строке запроса | 200 и признак `is_closed` |
+
+Создайте тестовые объявления и возьмите последний ID из вывода. Нужен `jq`.
 
 ```bash
-docker compose exec postgres psql -U postgres -d hw
+ITEM_ID=$(python -m scripts.seed --count 3 | jq -r '.[-1]')
+curl -fsS -X POST "http://localhost:8000/simple_predict?item_id=$ITEM_ID"
+TASK_ID=$(curl -fsS http://localhost:8000/async_predict \
+  -H 'Content-Type: application/json' -d "{\"item_id\":$ITEM_ID}" | jq -r '.task_id')
+curl -fsS "http://localhost:8000/moderation_result/$TASK_ID"
 ```
 
-Добавить тестового пользователя и объявление одним SQL-запросом:
+Ответ на синхронный запрос для объявления без изображений от
+неверифицированного продавца — `{"is_violation":true}`. Повторяйте
+запрос результата, пока задача имеет статус `pending`. В конечном
+статусе `completed` заполнено `is_violation`, в `failed` — `error_message`.
+Неверные входные данные дают 400, отсутствующее объявление или задача — 404.
 
-```sql
-WITH new_user AS (
-    INSERT INTO users (first_name, last_name, is_verified)
-    VALUES ('Ivan', 'Ivanov', FALSE)
-    RETURNING id
-)
-INSERT INTO ads (seller_id, name, description, category, images_qty)
-SELECT id, 'Book', 'Used book', 1, 0 FROM new_user
-RETURNING id;
-```
+## Фоновая доставка и обработка
 
-В Swagger вызовите `POST /simple_predict` с query-параметром `item_id`, равным ID из результата INSERT.
-
-Пример ответа для неподтверждённого продавца без изображений:
-
-```json
-{"is_violation": true}
-```
-
-- 200 — результат предсказания.
-- 400 — неверный или отсутствующий идентификатор.
-- 404 — объявление не найдено.
-
-`POST /predict` по-прежнему принимает полные данные объявления.
-
-Для фоновой модерации отправьте `POST /async_predict` с JSON
-`{"item_id": 1}` (подставьте ID объявления). API вернёт HTTP 202 и
-`{"task_id": 1, "status": "pending"}` после записи задачи и события outbox
-в одной транзакции PostgreSQL. `GET /moderation_result/{task_id}` возвращает
-статус `pending`, `completed` или `failed` вместе с полями `is_violation`
-и `error_message`. Для неизвестного ID возвращается 404, для невалидного
-ID — 400.
-
+API записывает задачу и событие outbox в одной транзакции PostgreSQL.
 Relay помечает запись как отправленную после подтверждения от Kafka.
 При сбое между подтверждением и фиксацией транзакции возможна повторная
-отправка. Воркер использует ID события для дедупликации, повторяет временные
-ошибки до трёх попыток и отправляет необработанные сообщения в DLQ. Offset
-подтверждается после обработки сообщения или записи в DLQ и сохранения
-статуса задачи. При сбое в этом промежутке возможны дубли в DLQ.
+отправка. Воркер сохраняет ID события и конечный статус задачи одной
+транзакцией. Повторы с тем же ID пропускаются. Для временных ошибок
+предусмотрено до трёх попыток с возрастающей паузой и случайной добавкой
+до 250 мс. После исчерпания попыток или постоянной ошибки воркер публикует
+сообщение в `moderation.requests.dlq`. Offset подтверждается после сохранения
+итогового статуса и, при ошибке, после записи в DLQ. Если запись в DLQ удалась,
+а транзакция PostgreSQL откатилась, в DLQ возможен дубль.
 
 ## Кэш и закрытие объявлений
 
@@ -109,6 +154,10 @@ API и воркер используют один Redis. Адрес по умо�
 | --- | --- | --- |
 | `POST /simple_predict?item_id=1` | `moderation:item:1` | 5 минут |
 | `GET /moderation_result/1` | `moderation:task:1` | 5 секунд для `pending`, 5 минут для итогового статуса |
+
+Пять минут покрывают повторные запросы к готовым результатам и ограничивают
+время хранения ключей. Пять секунд для `pending` сокращают число запросов
+к PostgreSQL при опросе и ограничивают время жизни промежуточного статуса.
 
 При попадании в кэш репозиторий возвращает ответ до подключения к PostgreSQL.
 При промахе он читает данные из БД и сохраняет ответ в Redis. Для
@@ -164,7 +213,7 @@ API и воркер освобождают соединение на время 
 200 со статусом `degraded` и полем `failed_dependency`. Оба health check и
 `/metrics` исключены из RED-метрик.
 
-## Аудит и мониторинг
+## Аудит и задачи cron
 
 После успешных ответов `/predict` и `/simple_predict` FastAPI добавляет строку
 в `logs/predictions.jsonl` через `BackgroundTasks`. Если процесс завершится
@@ -172,17 +221,43 @@ API и воркер освобождают соединение на время 
 с событиями outbox фиксируются в PostgreSQL до ответа, поэтому их обработку
 можно продолжить после перезапуска.
 
-Разовый запуск монитора из корня проекта:
+Для разового запуска из корня проекта выполните обе команды.
 
 ```bash
 python -m jobs.moderation_monitor
+python -m jobs.moderation_cleanup
 ```
 
-Монитор дописывает метрики в `logs/moderation_monitor.log`. Для запуска
-каждые пять минут подставьте абсолютный путь к проекту и его виртуальному
-окружению в `jobs/crontab.example` и добавьте строку в `crontab -e`.
-Если PostgreSQL использует другой адрес, задайте `DATABASE_URL` также
-для процесса cron.
+Монитор пишет в `logs/moderation_monitor.log` число задач в работе, возраст
+старейшей задачи, размер и возраст очереди outbox и количество ошибок за час.
+Если задача висит дольше 10 минут, в записи появляется `"alert": true`.
+
+Очистка удаляет опубликованные события по истечении 7 дней и записи
+дедупликации по истечении 30 дней. События незавершённых задач и ID событий,
+которые ещё есть в outbox, сохраняются. Один запуск удаляет до 5 000 строк
+из каждой таблицы. Пороги задаются через `OUTBOX_RETENTION_DAYS`,
+`PROCESSED_EVENTS_RETENTION_DAYS` и `CLEANUP_BATCH_SIZE`. Транзакционная
+advisory lock PostgreSQL допускает только один запуск очистки для общей
+БД. Параллельный запуск пишет `"skipped": true` и завершается.
+
+В `jobs/crontab.example` монитор запускается каждые пять минут, очистка —
+каждую минуту. Замените `/opt/ad-moderation-service` на абсолютный путь
+к проекту, проверьте путь к `venv` и добавьте обе строки через `crontab -e`.
+Если у БД нестандартный адрес, задайте `DATABASE_URL` и для cron.
+Очистка пишет число удалённых записей в `logs/moderation_cleanup.log`.
+
+## Проверка мониторинга
+
+1. Выполните `curl -fsS http://localhost:8000/metrics`. Метрики воркера и
+   relay доступны на портах 8001 и 8002 по тому же пути.
+2. У целей `api`, `worker` и `relay` после первого опроса должен быть статус `UP`.
+   [Prometheus Targets](http://localhost:9090/targets).
+3. Выполните запросы из раздела проверки HTTP API. В интерфейсе Prometheus
+   проверьте `cache_requests_total`, `moderation_messages_total{status="completed"}`
+   и `outbox_unpublished`. [Prometheus Graph](http://localhost:9090/graph).
+4. Выберите в Grafana интервал, в который попали запросы. Панели показывают трафик,
+   5xx и задержки API, работу модели, попадания в Redis, размер outbox,
+   обработку воркером и SLO. [Дашборд Grafana](http://localhost:3000/d/moderation).
 
 ## Нагрузочное тестирование
 
@@ -204,13 +279,18 @@ docker compose run --rm k6 run -e RATE=100 -e DURATION=35s /scripts/k6.js
 ```
 
 Для холодного прогона очистите Redis **в выделенном тестовом окружении**
-командой `docker compose exec -T redis redis-cli FLUSHALL`. Для тёплого
-прогона сначала запросите все подготовленные объявления, затем запустите
-сценарий в пределах TTL кэша (5 минут).
+командой `docker compose exec -T redis redis-cli FLUSHDB`. Для тёплого
+прогона сначала прогрейте кэш и запустите сценарий в пределах TTL (5 минут).
+
+```bash
+jq -r '.[]' load/items.json | xargs -P 8 -I '{}' \
+  curl -fsS -o /dev/null -X POST 'http://localhost:8000/simple_predict?item_id={}'
+```
 
 ### Результаты замеров
 
-На стенде Codex Cloud квота составила два vCPU. Один процесс API был
+Замеры сделаны на версии ДЗ №6, на которой основан проект. На стенде
+Codex Cloud квота составила два vCPU. Один процесс API был
 закреплён за одним логическим ядром. PostgreSQL 16 Alpine, Redis 7 и k6
 0.54.0 работали в Docker. Из-за лимита диска Grafana 11.1.4 запускалась
 из файлов Docker-образа с тем же конфигом provisioning. В облачном стенде
@@ -269,7 +349,7 @@ docker compose run --rm k6 run -e RATE=150 -e DURATION=150s /scripts/k6.js
 
 ![SimplePredictErrorBudgetBurn в состоянии firing](observability/screenshots/alert-firing.png)
 
-## Бонус 1. Bulkhead и load shedding
+## Bulkhead и load shedding
 
 `/predict` и `/simple_predict` делят один семафор на процесс API.
 `/simple_predict` занимает слот только при вызове модели после промаха
@@ -326,7 +406,7 @@ docker compose run --rm -e GOMAXPROCS=1 k6 run -e RATE=650 -e BURST_SECONDS=25 /
 соединения без семафора и 5 048 с лимитом в 24 слота. При включённом
 лимите модели p99 и время восстановления в этом сценарии выросли.
 
-## Бонус 2. Сквозной trace_id
+## Сквозной trace_id
 
 API возвращает `X-Request-ID` в HTTP-ответе. API принимает ID длиной
 до 128 печатных ASCII-символов и генерирует новый ID при пустом или
@@ -336,36 +416,27 @@ Kafka `trace_id`, а воркер использует его в логах об
 отправки в DLQ. Служебные записи без запроса и старые события без ID
 содержат `"trace_id": null`. У метрик нет лейбла `trace_id`.
 
-После миграции `V0004` запустите процессы в трёх терминалах и
-перенаправьте их вывод в файлы.
+Запустите процессы с перенаправлением логов как в разделе запуска.
+Подставьте ID открытого объявления. Записи relay и воркера появятся
+после публикации и обработки.
 
 ```bash
-mkdir -p logs
-python -m uvicorn main:app --host 0.0.0.0 --log-config logging.json > logs/api.jsonl 2>&1
-python -m jobs.outbox_relay > logs/relay.jsonl 2>&1
-python -m jobs.moderation_worker > logs/worker.jsonl 2>&1
-```
-
-Подставьте ID открытого объявления. Сразу после запроса запись API уже
-видна, а записи relay и воркера появятся после публикации и обработки.
-
-```bash
-TRACE_ID=hw6-bonus-1797695879
-ITEM_ID=40001
+TRACE_ID=ad-61024-demo
+ITEM_ID=61024
 curl -si http://localhost:8000/async_predict \
   -H "X-Request-ID: $TRACE_ID" -H 'Content-Type: application/json' \
   -d "{\"item_id\":$ITEM_ID}"
 grep -hF "$TRACE_ID" logs/{api,relay,worker}.jsonl | grep '"event"'
 ```
 
-В проверочном запросе API вернул `202 Accepted` с
-`x-request-id: hw6-bonus-1797695879` и телом
-`{"task_id":4,"status":"pending"}`. По этому ID нашлись записи всех трёх процессов.
+В скринкасте API вернул `202 Accepted` с
+`x-request-id: ad-61024-demo` и телом
+`{"task_id":50,"status":"pending"}`. По этому ID нашлись записи всех трёх процессов.
 
 ```jsonl
-{"timestamp": "2026-12-19T15:57:59.699464+00:00", "level": "INFO", "logger": "routers.predict", "message": "Задача поставлена в очередь", "trace_id": "hw6-bonus-1797695879", "event": "moderation_enqueued", "task_id": 4}
-{"timestamp": "2026-12-19T15:57:59.809303+00:00", "level": "INFO", "logger": "moderation.relay", "message": "Событие outbox опубликовано", "trace_id": "hw6-bonus-1797695879", "event": "outbox_published", "event_id": "6d929764-7388-4f40-960e-8708abee173d"}
-{"timestamp": "2026-12-19T15:58:00.045852+00:00", "level": "INFO", "logger": "moderation.worker", "message": "Задача модерации завершена", "trace_id": "hw6-bonus-1797695879", "event": "moderation_completed", "task_id": 4, "event_id": "6d929764-7388-4f40-960e-8708abee173d"}
+{"timestamp": "2026-12-19T16:20:43.597729+00:00", "level": "INFO", "logger": "routers.predict", "message": "Задача поставлена в очередь", "trace_id": "ad-61024-demo", "event": "moderation_enqueued", "task_id": 50}
+{"timestamp": "2026-12-19T16:20:44.054709+00:00", "level": "INFO", "logger": "moderation.relay", "message": "Событие outbox опубликовано", "trace_id": "ad-61024-demo", "event": "outbox_published", "event_id": "34585ace-1819-437a-84c5-cd462f2b3398"}
+{"timestamp": "2026-12-19T16:20:44.392102+00:00", "level": "INFO", "logger": "moderation.worker", "message": "Задача модерации завершена", "trace_id": "ad-61024-demo", "event": "moderation_completed", "task_id": 50, "event_id": "34585ace-1819-437a-84c5-cd462f2b3398"}
 ```
 
 ## Тесты
@@ -391,8 +462,11 @@ Redis используют уникальный префикс ключей. Д�
 только созданные ими схемы и ключи. Полный набор тестов сервиса запускается
 командой `pytest -v`.
 
-На стенде дополнительно проверен путь от `/async_predict` до
-`/moderation_result/{task_id}` с Redpanda 24.2.7. Три задачи завершились,
-воркер записал три наблюдения сквозной задержки, очередь outbox опустела.
+На стенде дополнительно проверены два воркера с Redpanda 24.2.7.
+После отправки 18 задач один воркер получил `SIGTERM` во время обработки.
+Он завершил текущее сообщение, вышел из consumer group, а второй воркер
+обработал остаток очереди. Все 18 задач получили статус `completed`,
+отставание группы вернулось к нулю.
 
-ДЗ №2 проверяется из каждой папки задания отдельно (см. `hw2/README.md`).
+Самостоятельные упражнения по asyncio и потокам проверяются из каждой
+папки задания. [Инструкция для ДЗ №2](hw2/README.md).

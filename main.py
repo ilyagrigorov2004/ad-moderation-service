@@ -15,8 +15,7 @@ from db.prediction_cache import PredictionCache, redis_client
 from http_metrics import HTTPMetricsMiddleware
 from request_trace import RequestTraceMiddleware
 from routers.predict import router as predict_router
-from routers.users import router as user_router
-from services.moderation import ModelTimeoutError
+from services.moderation import BusinessLogicError, ModelError, ModelTimeoutError
 from services.model_bulkhead import ModelBulkhead, ModelOverloaded
 
 
@@ -35,20 +34,33 @@ class ModerationAPI(FastAPI):
         return RequestTraceMiddleware(super().build_middleware_stack())
 
 
-app = ModerationAPI(lifespan=lifespan)
+app = ModerationAPI(title="Модерация объявлений", lifespan=lifespan)
 
 
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request, exc):
     return JSONResponse(
         status_code=400,
-        content={"detail": exc.errors()},
+        content={"detail": [
+            {"type": error["type"], "loc": error["loc"], "msg": error["msg"]}
+            for error in exc.errors()
+        ]},
     )
 
 
 @app.exception_handler(DatabaseUnavailable)
 async def database_unavailable(request: Request, exc: DatabaseUnavailable):
     return JSONResponse(status_code=503, content={"detail": "PostgreSQL temporarily unavailable"})
+
+
+@app.exception_handler(BusinessLogicError)
+async def business_error(request: Request, exc: BusinessLogicError):
+    return JSONResponse(status_code=500, content={"detail": str(exc)})
+
+
+@app.exception_handler(ModelError)
+async def model_error(request: Request, exc: ModelError):
+    return JSONResponse(status_code=500, content={"detail": "Internal Server Error"})
 
 
 @app.exception_handler(ModelTimeoutError)
@@ -101,7 +113,6 @@ async def root():
     return {"message": "Hello World"}
 
 
-app.include_router(user_router)
 app.include_router(predict_router)
 app.add_middleware(
     HTTPMetricsMiddleware,

@@ -128,7 +128,7 @@ def test_relay_reconnects_after_failed_start(monkeypatch):
     next_producer.start.side_effect = asyncio.CancelledError
     producers = iter((unavailable, next_producer))
     pause = AsyncMock()
-    monkeypatch.setattr(outbox_relay, "AIOKafkaProducer", lambda **_: next(producers))
+    monkeypatch.setattr("jobs.kafka.AIOKafkaProducer", lambda **_: next(producers))
     monkeypatch.setattr(outbox_relay.asyncio, "sleep", pause)
 
     with pytest.raises(asyncio.CancelledError):

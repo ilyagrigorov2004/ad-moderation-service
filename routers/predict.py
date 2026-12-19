@@ -4,8 +4,7 @@ from functools import partial
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query, Request
 from redis.exceptions import RedisError
 
-from db.connection import ConnectionFactory, DatabaseUnavailable, get_connection_factory
-from repositories.ads import AdRepository
+from db.connection import ConnectionFactory, get_connection_factory
 from repositories.moderation_tasks import ModerationTaskRepository
 from schemas.moderation_tasks import (
     MAX_DB_ID,
@@ -14,8 +13,7 @@ from schemas.moderation_tasks import (
     ModerationResultResponse,
 )
 from schemas.predict import PredictRequest, PredictResponse
-from services.moderation import BusinessLogicError, ModelTimeoutError, ModerationService
-from services.model_bulkhead import ModelOverloaded
+from services.moderation import ModerationService
 from services.prediction_audit import write_prediction
 
 router = APIRouter()
@@ -23,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 
 def get_moderation_service() -> ModerationService:
-    return ModerationService(AdRepository())
+    return ModerationService()
 
 
 def get_repository(
@@ -40,14 +38,7 @@ async def predict(
     request: Request,
     service: ModerationService = Depends(get_moderation_service),
 ):
-    try:
-        is_violation = await request.app.state.model_bulkhead.run(service.predict_violation, payload)
-    except (ModelTimeoutError, ModelOverloaded):
-        raise
-    except BusinessLogicError as error:
-        raise HTTPException(status_code=500, detail=str(error)) from error
-    except Exception as error:
-        raise HTTPException(status_code=500, detail="Internal Server Error") from error
+    is_violation = await request.app.state.model_bulkhead.run(service.predict_violation, payload)
 
     background_tasks.add_task(write_prediction, payload.item_id, is_violation, "/predict")
     return PredictResponse(is_violation=is_violation)
@@ -61,15 +52,8 @@ async def simple_predict(
     service: ModerationService = Depends(get_moderation_service),
     repository: ModerationTaskRepository = Depends(get_repository),
 ):
-    try:
-        predict = partial(request.app.state.model_bulkhead.run, service.predict_violation)
-        result = await repository.get_prediction(item_id, predict)
-    except (ModelTimeoutError, ModelOverloaded, DatabaseUnavailable):
-        raise
-    except BusinessLogicError as error:
-        raise HTTPException(status_code=500, detail=str(error)) from error
-    except Exception as error:
-        raise HTTPException(status_code=500, detail="Internal Server Error") from error
+    predict = partial(request.app.state.model_bulkhead.run, service.predict_violation)
+    result = await repository.get_prediction(item_id, predict)
     if result is None:
         raise HTTPException(status_code=404, detail="Ad not found")
 

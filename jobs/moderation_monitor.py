@@ -9,6 +9,7 @@ from pathlib import Path
 import asyncpg
 
 from db.connection import database_url
+from request_trace import trace_id
 
 LOG_DIR = Path(__file__).resolve().parents[1] / "logs"
 ALERT_AFTER_SECONDS = 600
@@ -67,6 +68,7 @@ def run_monitor(log_dir: Path = LOG_DIR) -> None:
             record = {"ok": False, "error": f"{type(error).__name__}: {error}"}
 
         record["timestamp"] = datetime.now(UTC).isoformat()
+        record["trace_id"] = trace_id.get()
         with (log_dir / "moderation_monitor.log").open("a", encoding="utf-8") as log:
             log.write(json.dumps(record, ensure_ascii=False) + "\n")
 

@@ -22,7 +22,7 @@ class ModerationTaskRepository:
     async def _lock_open_ad(self, connection: asyncpg.Connection, item_id: int) -> bool:
         # FOR SHARE исключает закрытие объявления до конца транзакции.
         ad_id = await connection.fetchval(
-            "SELECT id FROM ads WHERE id = $1 AND NOT is_closed FOR SHARE", item_id
+            "SELECT id FROM advertisements WHERE id = $1 AND NOT is_closed FOR SHARE", item_id
         )
         return ad_id is not None
 
@@ -135,7 +135,7 @@ class ModerationTaskRepository:
     async def close(self, item_id: int) -> bool:
         async with self.connect() as connection, connection.transaction():
             ad_id = await connection.fetchval(
-                "UPDATE ads SET is_closed = TRUE WHERE id = $1 RETURNING id", item_id
+                "UPDATE advertisements SET is_closed = TRUE WHERE id = $1 RETURNING id", item_id
             )
             if ad_id is None:
                 return False

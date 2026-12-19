@@ -6,6 +6,8 @@ import json
 import logging
 import os
 import random
+import signal
+from asyncio import sleep
 from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 from typing import Annotated
@@ -20,7 +22,7 @@ from redis.exceptions import RedisError
 
 from db.connection import DATABASE_ERRORS, POOL_ACQUIRE_TIMEOUT_S, database_url
 from db.prediction_cache import PredictionCache, redis_client
-from jobs.kafka import DLQ_TOPIC, REQUESTS_TOPIC, bootstrap_servers, encode_json
+from jobs.kafka import DLQ_TOPIC, REQUESTS_TOPIC, create_consumer, create_producer, encode_json
 from metrics import MODERATION_DLQ, MODERATION_E2E, MODERATION_MESSAGES, MODERATION_RETRIES
 from repositories.ads import AdRepository
 from repositories.moderation_tasks import ModerationTaskRepository
@@ -107,13 +109,15 @@ async def handle_event(
                 if item_id == event.item_id else None
             )
             if payload is None:
-                if await connection.fetchval("SELECT is_closed FROM ads WHERE id = $1", event.item_id):
+                if await connection.fetchval(
+                    "SELECT is_closed FROM advertisements WHERE id = $1", event.item_id,
+                ):
                     await claim_event(connection, event.event_id)
                     MODERATION_MESSAGES.labels("duplicate").inc()
                     return
                 raise PermanentModerationError("No open ad matches the pending moderation task")
 
-        is_violation = await ModerationService(repository).predict_violation(payload)
+        is_violation = await ModerationService().predict_violation(payload)
 
         # Фиксируем дедупликацию и результат вместе. Если задачу закрыли во
         # время предсказания, UPDATE не изменит ни одной строки.
@@ -157,7 +161,7 @@ async def handle_with_retry(
                 "Попытка %d обработки события %s завершилась ошибкой: %s",
                 attempt, event.event_id, error,
             )
-            await asyncio.sleep(backoff_delay(attempt - 1))
+            await sleep(backoff_delay(attempt - 1))
             MODERATION_RETRIES.inc()
 
 
@@ -265,36 +269,45 @@ async def process_message(
             await reject_message(tasks, producer, message, error, attempts, event)
 
 
+async def process_and_commit(
+    tasks: ModerationTaskRepository,
+    consumer: AIOKafkaConsumer,
+    producer: AIOKafkaProducer,
+    message: ConsumerRecord,
+) -> None:
+    await process_message(tasks, producer, message)
+    partition = TopicPartition(message.topic, message.partition)
+    await consumer.commit({partition: message.offset + 1})
+
+
 async def consume(
     tasks: ModerationTaskRepository,
     consumer: AIOKafkaConsumer,
     producer: AIOKafkaProducer,
 ) -> None:
     async for message in consumer:
-        await process_message(tasks, producer, message)
-        partition = TopicPartition(message.topic, message.partition)
-        await consumer.commit({partition: message.offset + 1})
+        # При остановке прерываем ожидание Kafka, но даём текущему сообщению
+        # завершить обработку (включая ретраи, DLQ и подтверждение offset).
+        current = asyncio.create_task(process_and_commit(tasks, consumer, producer, message))
+        try:
+            await asyncio.shield(current)
+        except asyncio.CancelledError:
+            await current
+            raise
 
 
 async def run_consumer() -> None:
-    servers = bootstrap_servers()
     async with AsyncExitStack() as stack:
         pool = await stack.enter_async_context(
             asyncpg.create_pool(
                 database_url(), min_size=0, max_size=1, timeout=5, command_timeout=10
             )
         )
-        producer = AIOKafkaProducer(bootstrap_servers=servers, acks="all")
+        producer = create_producer()
         stack.push_async_callback(producer.stop)
         await producer.start()
 
-        consumer = AIOKafkaConsumer(
-            REQUESTS_TOPIC,
-            bootstrap_servers=servers,
-            group_id=CONSUMER_GROUP,
-            enable_auto_commit=False,
-            auto_offset_reset="earliest",
-        )
+        consumer = create_consumer(CONSUMER_GROUP)
         stack.push_async_callback(consumer.stop)
         await consumer.start()
         logger.info("Читаем %s в группе %s", REQUESTS_TOPIC, CONSUMER_GROUP)
@@ -305,22 +318,51 @@ async def run_consumer() -> None:
         await consume(tasks, consumer, producer)
 
 
-async def main() -> None:
+async def run_worker() -> None:
     delay = BACKOFF_BASE_S
     while True:
         try:
             await run_consumer()
             return
         except (KafkaError, RedisError, *DATABASE_ERRORS) as error:
+            if asyncio.current_task().cancelling():
+                logger.warning("Сбой при остановке воркера: %s", error)
+                return
             logger.warning("Сбой воркера: %s. Повтор через %s с", error, delay)
-            await asyncio.sleep(delay)
+            await sleep(delay)
             delay = min(delay * 2, BACKOFF_CAP_S)
+
+
+async def main() -> None:
+    loop = asyncio.get_running_loop()
+    worker = asyncio.create_task(run_worker())
+
+    def request_shutdown() -> None:
+        if not worker.cancelling():
+            logger.info("Останавливаем воркер после текущего сообщения")
+            worker.cancel()
+
+    signals = (signal.SIGINT, signal.SIGTERM)
+    for signum in signals:
+        loop.add_signal_handler(signum, request_shutdown)
+    try:
+        await worker
+    except asyncio.CancelledError:
+        if asyncio.current_task().cancelling():
+            raise
+        logger.info("Воркер остановлен")
+    finally:
+        for signum in signals:
+            loop.remove_signal_handler(signum)
 
 
 if __name__ == "__main__":
     configure_json_logging()
-    start_http_server(int(os.getenv("WORKER_METRICS_PORT", "8001")))
+    server, _ = start_http_server(int(os.getenv("WORKER_METRICS_PORT", "8001")))
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
         pass
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -1,8 +1,8 @@
 import asyncio
 import json
+import signal
 from dataclasses import replace
 from datetime import datetime, timezone
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call
 from uuid import uuid4
 
@@ -64,9 +64,7 @@ def producer():
 @pytest.fixture
 def pause(monkeypatch):
     sleep = AsyncMock()
-    monkeypatch.setattr(
-        worker, "asyncio", SimpleNamespace(sleep=sleep, timeout=asyncio.timeout)
-    )
+    monkeypatch.setattr(worker, "sleep", sleep)
     return sleep
 
 
@@ -294,12 +292,118 @@ def test_worker_reconnects_after_infrastructure_errors(pause, monkeypatch):
         ],
     )
     monkeypatch.setattr(worker, "run_consumer", run_consumer)
-    asyncio.run(worker.main())
+    asyncio.run(worker.run_worker())
 
     assert run_consumer.await_count == 9
     assert pause.await_args_list == [
         call(delay) for delay in (0.5, 1, 2, 4, 8, 10, 10, 10)
     ]
+
+
+def intercept_signals(monkeypatch):
+    callbacks = {}
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "add_signal_handler", callbacks.__setitem__)
+    monkeypatch.setattr(loop, "remove_signal_handler", callbacks.pop)
+    return callbacks
+
+
+@pytest.mark.parametrize("outcome", ["completed", "failed", "dlq_unavailable"])
+def test_shutdown_drains_retries_and_commits_only_after_success(monkeypatch, producer, outcome):
+    body = encode_json({
+        "event_id": str(uuid4()), "task_id": 7, "item_id": 2,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    })
+    message = ConsumerRecord(
+        topic=REQUESTS_TOPIC, partition=1, offset=4, timestamp=0, timestamp_type=0,
+        key=b"2", value=body, checksum=None, serialized_key_size=1,
+        serialized_value_size=len(body), headers=[],
+    )
+    consumer = make_consumer(message, replace(message, offset=5))
+    tasks = MagicMock(finish=AsyncMock(return_value=None))
+    tasks.connect.return_value.__aenter__.return_value = MagicMock()
+    monkeypatch.setattr(worker, "claim_event", AsyncMock(return_value=True))
+    busy = worker.TemporaryModerationError("Model busy")
+    handle = AsyncMock(side_effect=[busy, busy, None if outcome == "completed" else busy])
+    monkeypatch.setattr(worker, "handle_event", handle)
+    if outcome == "dlq_unavailable":
+        producer.send_and_wait.side_effect = KafkaConnectionError("DLQ offline")
+
+    async def check():
+        callbacks = intercept_signals(monkeypatch)
+
+        async def shutdown_during_backoff(delay):
+            callbacks[signal.SIGTERM]()
+            await asyncio.sleep(0)
+            callbacks[signal.SIGINT]()
+
+        monkeypatch.setattr(worker, "sleep", shutdown_during_backoff)
+        monkeypatch.setattr(worker, "run_consumer", lambda: worker.consume(tasks, consumer, producer))
+        async with asyncio.timeout(1):
+            await worker.main()
+        assert not callbacks
+
+    asyncio.run(check())
+    assert handle.await_count == 3
+    if outcome == "completed":
+        producer.send_and_wait.assert_not_awaited()
+    else:
+        check_dlq(producer, message, "TemporaryModerationError", attempts=3)
+    if outcome == "dlq_unavailable":
+        consumer.commit.assert_not_awaited()
+    else:
+        consumer.commit.assert_awaited_once_with({TopicPartition(REQUESTS_TOPIC, 1): 5})
+
+
+def test_idle_shutdown_closes_clients_without_committing(monkeypatch):
+    pool, redis = MagicMock(), MagicMock()
+    producer = MagicMock(start=AsyncMock(), stop=AsyncMock())
+    consumer = MagicMock(start=AsyncMock(), stop=AsyncMock(), commit=AsyncMock())
+    monkeypatch.setattr(worker.asyncpg, "create_pool", lambda *args, **kwargs: pool)
+    monkeypatch.setattr(worker, "redis_client", lambda: redis)
+    monkeypatch.setattr("jobs.kafka.AIOKafkaProducer", lambda **kwargs: producer)
+    factory = MagicMock(return_value=consumer)
+    monkeypatch.setattr("jobs.kafka.AIOKafkaConsumer", factory)
+
+    async def check():
+        callbacks = intercept_signals(monkeypatch)
+
+        async def idle_consumer():
+            callbacks[signal.SIGINT]()
+            await asyncio.Event().wait()
+            yield
+
+        consumer.__aiter__.side_effect = idle_consumer
+        async with asyncio.timeout(1):
+            await worker.main()
+
+    asyncio.run(check())
+    assert factory.call_args.kwargs["group_id"] == worker.CONSUMER_GROUP
+    assert factory.call_args.kwargs["enable_auto_commit"] is False
+    consumer.commit.assert_not_awaited()
+    consumer.stop.assert_awaited_once()
+    producer.stop.assert_awaited_once()
+    pool.__aexit__.assert_awaited_once()
+    redis.__aexit__.assert_awaited_once()
+
+
+def test_shutdown_interrupts_reconnect_wait(monkeypatch):
+    start = AsyncMock(side_effect=KafkaConnectionError("broker unavailable"))
+    monkeypatch.setattr(worker, "run_consumer", start)
+
+    async def check():
+        callbacks = intercept_signals(monkeypatch)
+
+        async def reconnect_wait(delay):
+            callbacks[signal.SIGTERM]()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(worker, "sleep", reconnect_wait)
+        async with asyncio.timeout(1):
+            await worker.main()
+
+    asyncio.run(check())
+    start.assert_awaited_once()
 
 
 @pytest.mark.integration
