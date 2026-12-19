@@ -2,14 +2,17 @@
 
 import asyncio
 import logging
+import os
 from contextlib import AsyncExitStack
 
 import asyncpg
 from aiokafka import AIOKafkaProducer
 from aiokafka.errors import KafkaError
+from prometheus_client import start_http_server
 
-from db.connection import database_url
+from db.connection import POOL_ACQUIRE_TIMEOUT_S, database_url
 from jobs.kafka import bootstrap_servers
+from metrics import OUTBOX_OLDEST, OUTBOX_UNPUBLISHED
 
 POLL_INTERVAL = 1.0
 RECONNECT_DELAY = 5.0
@@ -69,9 +72,41 @@ async def run_relay() -> None:
             await asyncio.sleep(RECONNECT_DELAY)
 
 
+async def monitor_outbox() -> None:
+    # Отдельное соединение даёт видеть backlog, даже когда Kafka недоступна.
+    async with asyncpg.create_pool(
+        database_url(), min_size=0, max_size=1, timeout=1, command_timeout=2,
+    ) as pool:
+        while True:
+            try:
+                async with pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S) as connection:
+                    row = await connection.fetchrow(
+                        """
+                        SELECT count(*) AS backlog,
+                               COALESCE(EXTRACT(EPOCH FROM (now() - min(created_at))), 0) AS age
+                        FROM outbox
+                        WHERE published_at IS NULL
+                        """
+                    )
+                OUTBOX_UNPUBLISHED.set(row["backlog"])
+                OUTBOX_OLDEST.set(row["age"])
+            except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError) as exc:
+                OUTBOX_UNPUBLISHED.set(float("nan"))
+                OUTBOX_OLDEST.set(float("nan"))
+                logger.warning("Не удалось измерить outbox: %s", exc)
+            await asyncio.sleep(POLL_INTERVAL)
+
+
+async def main() -> None:
+    async with asyncio.TaskGroup() as group:
+        group.create_task(run_relay())
+        group.create_task(monitor_outbox())
+
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    start_http_server(int(os.getenv("RELAY_METRICS_PORT", "8002")))
     try:
-        asyncio.run(run_relay())
+        asyncio.run(main())
     except KeyboardInterrupt:
         pass

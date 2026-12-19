@@ -66,3 +66,4 @@ psycopg2-binary
 yandex-pgmigrate
 aiokafka
 redis>=5,<8
+prometheus-client==0.21.1

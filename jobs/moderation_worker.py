@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import logging
+import os
 import random
 from contextlib import AsyncExitStack
 from datetime import datetime, timezone
@@ -13,33 +14,24 @@ from uuid import UUID
 import asyncpg
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer, ConsumerRecord, TopicPartition
 from aiokafka.errors import KafkaError
+from prometheus_client import start_http_server
 from pydantic import BaseModel, Field, ValidationError
 from redis.exceptions import RedisError
 
-from db.connection import database_url
+from db.connection import DATABASE_ERRORS, POOL_ACQUIRE_TIMEOUT_S, database_url
 from db.prediction_cache import PredictionCache, redis_client
 from jobs.kafka import DLQ_TOPIC, REQUESTS_TOPIC, bootstrap_servers, encode_json
+from metrics import MODERATION_DLQ, MODERATION_E2E, MODERATION_MESSAGES, MODERATION_RETRIES
 from repositories.ads import AdRepository
 from repositories.moderation_tasks import ModerationTaskRepository
 from schemas.moderation_tasks import MAX_DB_ID
-from services.moderation import BusinessLogicError, ModerationService
+from services.moderation import BusinessLogicError, ModelError, ModerationService
 
 CONSUMER_GROUP = "moderation-worker"
 MAX_ATTEMPTS = 3
 BACKOFF_BASE_S = 0.5
 BACKOFF_CAP_S = 10.0
 BACKOFF_JITTER_S = 0.25
-PREDICTION_TIMEOUT_S = 10.0
-DATABASE_ERRORS = (
-    OSError,  # Включает TimeoutError.
-    asyncpg.PostgresConnectionError,
-    asyncpg.CannotConnectNowError,
-    asyncpg.TooManyConnectionsError,
-    asyncpg.AdminShutdownError,
-    asyncpg.CrashShutdownError,
-    asyncpg.QueryCanceledError,
-    asyncpg.TransactionRollbackError,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -93,48 +85,51 @@ async def handle_event(
     tasks: ModerationTaskRepository, event: ModerationEvent
 ) -> None:
     try:
-        async with tasks.connect() as connection, connection.transaction():
-            if not await claim_event(connection, event.event_id):
+        repository = AdRepository()
+        async with tasks.connect() as connection:
+            if await connection.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM processed_events WHERE event_id = $1)", event.event_id,
+            ):
                 logger.info("Событие %s уже обработано", event.event_id)
+                MODERATION_MESSAGES.labels("duplicate").inc()
                 return
 
-            # FOR KEY SHARE защищает задачу от удаления, но позволяет
-            # клиентам читать и кэшировать pending во время работы модели.
             item_id = await connection.fetchval(
                 """
                 SELECT item_id FROM moderation_results
                 WHERE id = $1 AND status = 'pending'
-                FOR KEY SHARE
                 """,
                 event.task_id,
             )
-            if item_id is None and await connection.fetchval(
-                "SELECT is_closed FROM ads WHERE id = $1", event.item_id
-            ):
-                # Закрытие удаляет задачи, в том числе уже отправленные в Kafka.
-                logger.info("Объявление %s закрыто, пропускаем задачу", event.item_id)
-                return
-            if item_id != event.item_id:
-                raise PermanentModerationError(
-                    "No pending moderation task matches the request"
-                )
-
-            repository = AdRepository()
-            payload = await repository.get_prediction_data(connection, item_id)
-            if payload is None:
-                raise PermanentModerationError(f"Ad {item_id} not found")
-
-            async with asyncio.timeout(PREDICTION_TIMEOUT_S):
-                is_violation = await ModerationService(repository).predict_violation(
-                    payload
-                )
-
-            await tasks.finish(
-                connection, event.task_id, item_id, is_violation=is_violation
+            payload = (
+                await repository.get_prediction_data(connection, item_id)
+                if item_id == event.item_id else None
             )
+            if payload is None:
+                if await connection.fetchval("SELECT is_closed FROM ads WHERE id = $1", event.item_id):
+                    await claim_event(connection, event.event_id)
+                    MODERATION_MESSAGES.labels("duplicate").inc()
+                    return
+                raise PermanentModerationError("No open ad matches the pending moderation task")
+
+        is_violation = await ModerationService(repository).predict_violation(payload)
+
+        # Фиксируем дедупликацию и результат вместе. Если задачу закрыли во
+        # время предсказания, UPDATE не изменит ни одной строки.
+        async with tasks.connect() as connection, connection.transaction():
+            created_at = None
+            if await claim_event(connection, event.event_id):
+                created_at = await tasks.finish(
+                    connection, event.task_id, item_id, is_violation=is_violation
+                )
+        if created_at is None:
+            MODERATION_MESSAGES.labels("duplicate").inc()
+        else:
+            MODERATION_E2E.observe((datetime.now(timezone.utc) - created_at).total_seconds())
+            MODERATION_MESSAGES.labels("completed").inc()
     except (BusinessLogicError, ValidationError) as error:
         raise PermanentModerationError(str(error)) from error
-    except DATABASE_ERRORS as error:
+    except (ModelError, *DATABASE_ERRORS) as error:
         raise TemporaryModerationError(str(error) or type(error).__name__) from error
 
 
@@ -155,6 +150,7 @@ async def handle_with_retry(
                 attempt, event.event_id, error,
             )
             await asyncio.sleep(backoff_delay(attempt - 1))
+            MODERATION_RETRIES.inc()
 
 
 def original_payload(raw: bytes | None) -> str | dict[str, str] | None:
@@ -186,6 +182,7 @@ async def send_to_dlq(
         message.topic, message.partition, message.offset, error,
     )
     await producer.send_and_wait(DLQ_TOPIC, encode_json(payload), key=message.key)
+    MODERATION_DLQ.inc()
 
 
 def recover_event_id(raw: bytes | None) -> UUID | None:
@@ -209,11 +206,13 @@ async def reject_message(
     event_id = event.event_id if event is not None else recover_event_id(message.value)
     if event_id is None:
         await send_to_dlq(producer, message, error, attempts)
+        MODERATION_MESSAGES.labels("failed").inc()
         return
 
     async with tasks.connect() as connection, connection.transaction():
         if not await claim_event(connection, event_id):
             logger.info("Событие %s уже обработано", event_id)
+            MODERATION_MESSAGES.labels("duplicate").inc()
             return
 
         if event is None:
@@ -225,13 +224,17 @@ async def reject_message(
             except PermanentModerationError:
                 event = None
 
+        created_at = None
         if event is not None:
-            await tasks.finish(
+            created_at = await tasks.finish(
                 connection, event.task_id, event.item_id, error_message=str(error)
             )
 
         # При недоступной DLQ откатываем статус и processed_events.
         await send_to_dlq(producer, message, error, attempts)
+    if created_at is not None:
+        MODERATION_E2E.observe((datetime.now(timezone.utc) - created_at).total_seconds())
+    MODERATION_MESSAGES.labels("failed").inc()
 
 
 async def process_message(
@@ -285,7 +288,9 @@ async def run_consumer() -> None:
         await consumer.start()
         logger.info("Читаем %s в группе %s", REQUESTS_TOPIC, CONSUMER_GROUP)
         redis = await stack.enter_async_context(redis_client())
-        tasks = ModerationTaskRepository(pool.acquire, PredictionCache(redis))
+        tasks = ModerationTaskRepository(
+            lambda: pool.acquire(timeout=POOL_ACQUIRE_TIMEOUT_S), PredictionCache(redis),
+        )
         await consume(tasks, consumer, producer)
 
 
@@ -303,6 +308,7 @@ async def main() -> None:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(name)s] %(message)s")
+    start_http_server(int(os.getenv("WORKER_METRICS_PORT", "8001")))
     try:
         asyncio.run(main())
     except KeyboardInterrupt:

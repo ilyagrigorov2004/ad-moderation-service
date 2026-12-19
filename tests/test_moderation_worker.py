@@ -9,6 +9,7 @@ from uuid import uuid4
 import pytest
 from aiokafka import ConsumerRecord, TopicPartition
 from aiokafka.errors import CommitFailedError, KafkaConnectionError
+from prometheus_client import REGISTRY
 
 from db.prediction_cache import PredictionCache, redis_client
 from jobs import moderation_worker as worker
@@ -135,6 +136,8 @@ def test_temporary_error_retried_until_success(
     event, message = pending_request
     prediction = AsyncMock(side_effect=[TimeoutError(), TimeoutError(), True])
     monkeypatch.setattr(worker.ModerationService, "predict_violation", prediction)
+    metric = "moderation_retries_total"
+    before = REGISTRY.get_sample_value(metric)
 
     async def check():
         await worker.process_message(tasks, producer, message)
@@ -146,6 +149,7 @@ def test_temporary_error_retried_until_success(
     asyncio.run(check())
     assert prediction.await_count == 3
     assert pause.await_count == 2
+    assert REGISTRY.get_sample_value(metric) - before == 2
     producer.send_and_wait.assert_not_awaited()
 
 
@@ -188,6 +192,8 @@ def test_exhausted_retries_require_confirmed_dlq_before_commit(
     consumer = make_consumer(message)
     if dlq_unavailable:
         producer.send_and_wait.side_effect = KafkaConnectionError("DLQ unavailable")
+    retries = REGISTRY.get_sample_value("moderation_retries_total")
+    dlq = REGISTRY.get_sample_value("moderation_dlq_total")
 
     async def check():
         if dlq_unavailable:
@@ -209,6 +215,8 @@ def test_exhausted_retries_require_confirmed_dlq_before_commit(
     asyncio.run(check())
     assert prediction.await_count == 3
     assert pause.await_count == 2
+    assert REGISTRY.get_sample_value("moderation_retries_total") - retries == 2
+    assert REGISTRY.get_sample_value("moderation_dlq_total") - dlq == int(not dlq_unavailable)
     check_dlq(producer, message, "TemporaryModerationError", attempts=3)
 
 

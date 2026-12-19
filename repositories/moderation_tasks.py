@@ -1,5 +1,6 @@
 import json
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from uuid import uuid4
 
 import asyncpg
@@ -89,16 +90,16 @@ class ModerationTaskRepository:
 
         async with self.connect() as connection:
             payload = await AdRepository().get_prediction_data(connection, item_id)
-            if payload is None:
-                return None
-            result = PredictResponse(is_violation=await predict(payload))
+        if payload is None:
+            return None
 
-            # За время работы модели объявление могли закрыть.
-            async with connection.transaction():
-                if not await self._lock_open_ad(connection, item_id):
-                    return None
-                await self.cache.set_item(item_id, result)
-            return result
+        result = PredictResponse(is_violation=await predict(payload))
+        # За время работы модели объявление могли закрыть.
+        async with self.connect() as connection, connection.transaction():
+            if not await self._lock_open_ad(connection, item_id):
+                return None
+            await self.cache.set_item(item_id, result)
+        return result
 
     async def finish(
         self,
@@ -108,16 +109,16 @@ class ModerationTaskRepository:
         *,
         is_violation: bool | None = None,
         error_message: str | None = None,
-    ) -> None:
+    ) -> datetime | None:
         """Вызывается в транзакции воркера вместе с записью processed_events."""
         if (is_violation is None) == (error_message is None):
             raise ValueError("Expected either a prediction or an error")
-        updated = await connection.fetchval(
+        created_at = await connection.fetchval(
             """
             UPDATE moderation_results
-            SET status = $3, is_violation = $4, error_message = $5, processed_at = now()
+            SET status = $3, is_violation = $4, error_message = $5, processed_at = clock_timestamp()
             WHERE id = $1 AND item_id = $2 AND status = 'pending'
-            RETURNING id
+            RETURNING created_at
             """,
             task_id,
             item_id,
@@ -125,8 +126,9 @@ class ModerationTaskRepository:
             is_violation,
             error_message,
         )
-        if updated is not None:
+        if created_at is not None:
             await self.cache.invalidate(item_id, [task_id])
+        return created_at
 
     async def close(self, item_id: int) -> bool:
         async with self.connect() as connection, connection.transaction():

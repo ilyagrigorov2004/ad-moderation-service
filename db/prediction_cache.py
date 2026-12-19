@@ -7,6 +7,7 @@ from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
 from redis.exceptions import RedisError
 
+from metrics import CACHE_REQUESTS
 from schemas.moderation_tasks import ModerationResultResponse
 from schemas.predict import PredictResponse
 
@@ -23,8 +24,8 @@ PENDING_TTL = 5
 def redis_client() -> Redis:
     return Redis.from_url(
         os.getenv("REDIS_URL", "redis://localhost:6379/0"),
-        socket_connect_timeout=1,
-        socket_timeout=1,
+        socket_connect_timeout=0.15,
+        socket_timeout=0.15,
         retry=Retry(NoBackoff(), retries=0),
     )
 
@@ -56,22 +57,31 @@ class PredictionCache:
     async def invalidate(self, item_id: int, task_ids: list[int]) -> None:
         # При ошибке удаления вызывающий код откатит изменение в PostgreSQL.
         keys = [self._item_key(item_id), *(self._task_key(tid) for tid in task_ids)]
-        await self.redis.delete(*keys)
+        try:
+            await self.redis.delete(*keys)
+        except RedisError as error:
+            CACHE_REQUESTS.labels("error").inc()
+            logger.warning("Не удалось удалить записи из Redis: %s", error)
+            raise
 
     async def _read[T: (PredictResponse, ModerationResultResponse)](
         self, key: str, model: type[T]
     ) -> T | None:
         try:
             value = await self.redis.get(key)
-            return model.model_validate_json(value) if value is not None else None
-        except (RedisError, ValidationError):
-            logger.warning("Не удалось прочитать %s из Redis", key, exc_info=True)
+            prediction = model.model_validate_json(value) if value is not None else None
+        except (RedisError, ValidationError) as error:
+            CACHE_REQUESTS.labels("error").inc()
+            logger.warning("Не удалось прочитать %s из Redis: %s", key, error)
             return None
+        CACHE_REQUESTS.labels("hit" if prediction is not None else "miss").inc()
+        return prediction
 
     async def _write(
         self, key: str, value: PredictResponse | ModerationResultResponse, ttl: int
     ) -> None:
         try:
             await self.redis.set(key, value.model_dump_json(), ex=ttl)
-        except RedisError:
-            logger.warning("Не удалось записать %s в Redis", key, exc_info=True)
+        except RedisError as error:
+            CACHE_REQUESTS.labels("error").inc()
+            logger.warning("Не удалось записать %s в Redis: %s", key, error)

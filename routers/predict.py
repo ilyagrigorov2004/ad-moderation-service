@@ -1,7 +1,7 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query, Request
 from redis.exceptions import RedisError
 
-from db.connection import ConnectionFactory, get_connection_factory
+from db.connection import ConnectionFactory, DatabaseUnavailable, get_connection_factory
 from repositories.ads import AdRepository
 from repositories.moderation_tasks import ModerationTaskRepository
 from schemas.moderation_tasks import (
@@ -11,7 +11,7 @@ from schemas.moderation_tasks import (
     ModerationResultResponse,
 )
 from schemas.predict import PredictRequest, PredictResponse
-from services.moderation import BusinessLogicError, ModerationService
+from services.moderation import BusinessLogicError, ModelTimeoutError, ModerationService
 from services.prediction_audit import write_prediction
 
 router = APIRouter()
@@ -36,6 +36,8 @@ async def predict(
 ):
     try:
         is_violation = await service.predict_violation(payload)
+    except ModelTimeoutError:
+        raise
     except BusinessLogicError as error:
         raise HTTPException(status_code=500, detail=str(error)) from error
     except Exception as error:
@@ -54,6 +56,8 @@ async def simple_predict(
 ):
     try:
         result = await repository.get_prediction(item_id, service.predict_violation)
+    except (ModelTimeoutError, DatabaseUnavailable):
+        raise
     except BusinessLogicError as error:
         raise HTTPException(status_code=500, detail=str(error)) from error
     except Exception as error:
